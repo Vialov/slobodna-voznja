@@ -10,6 +10,10 @@
     <color name="md_outline">#E4DDF0</color>
     <color name="md_text_primary">#17132B</color>
     <color name="md_text_secondary">#4D4668</color>
+    <color name="schedule_warning">#8B392D</color>
+    <color name="transfer_missed_text">#6B617E</color>
+    <color name="transfer_buffer">#256447</color>
+    <color name="transfer_short_wait">#795500</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
 </resources>

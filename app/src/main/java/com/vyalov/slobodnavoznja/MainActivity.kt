@@ -1,1076 +1,880 @@
 package com.vyalov.slobodnavoznja
 
-import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.graphics.toColorInt
+import androidx.core.text.buildSpannedString
+import androidx.core.view.AccessibilityDelegateCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import java.util.Calendar
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
+import java.util.Locale
+import kotlin.math.ceil
 
 class MainActivity : AppCompatActivity() {
-    private lateinit var scheduleService: ScheduleService
+    private val repository by lazy { ScheduleRepository.get(application) }
+    private val handler = Handler(Looper.getMainLooper())
+    private lateinit var results: RecyclerView
+    private lateinit var feedLayout: LinearLayoutManager
+    private val feedAdapter = TrainFeedAdapter()
     private lateinit var routeButton: Button
-    private lateinit var todayButton: Button
-    private lateinit var tomorrowButton: Button
-    private lateinit var timeChipsContainer: LinearLayout
-    private lateinit var departuresList: LinearLayout
+    private lateinit var refreshButton: Button
+    private lateinit var dateLabel: TextView
+    private val dayButtons = linkedMapOf<DayChoice, Button>()
+    private val timeButtons = linkedMapOf<TimeChoice, Button>()
+    private var data = SchedulesState()
+    private var requestedSelection: ScheduleSelection? = null
+    private var direction = TravelDirection.FromBelgrade
+    private var dayChoice: DayChoice? = null
+    private var timeChoice = TimeChoice.Now
+    private var selectedTime: Instant? = null
+    private var positionAtSelection = true
+    private var followFirstTrain = false
+    private var retainedPosition: FeedPosition? = null
+    private val expanded = mutableSetOf<String>()
+    private val delays = mutableMapOf<String, Int>()
+    private val rememberedBuses = mutableMapOf<String, MutableSet<String>>()
+    private var renderedMinute: Instant? = null
 
-    private var selectedDirection = Direction.Center
-    private var selectedServiceDayType = currentServiceDayType()
-    private var selectedTimeMode: TimeMode = TimeMode.Now
-    private var selectedDepartureIndex = -1
+    private val observer: (SchedulesState) -> Unit = {
+        data = it
+        render()
+    }
+    private val ticker = object : Runnable {
+        override fun run() {
+            val now = Instant.now().truncatedTo(ChronoUnit.MINUTES)
+            if (renderedMinute != now) render()
+            handler.postDelayed(this, 15_000)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = getString(R.string.app_name)
-        scheduleService = ScheduleService(TimetableRepository(this).load())
-        setContentView(buildContent())
-        refresh()
+        savedInstanceState?.let(::restoreChoices)
+        setContentView(buildScreen())
     }
 
-    private fun buildContent(): View {
-        return ScrollView(this).apply {
-            isFillViewport = true
-            setBackgroundColor(color(R.color.md_background))
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(screenHorizontalPadding(), 0, screenHorizontalPadding(), dp(if (isCompactLayout()) 20 else 24))
-                setBackgroundColor(color(R.color.md_background))
-
-                addView(appHeader())
-                addView(dayRow(), LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    topMargin = dp(if (isCompactLayout()) 4 else 6)
-                })
-                addView(timeRow(), LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    topMargin = dp(if (isCompactLayout()) 8 else 10)
-                })
-
-                departuresList = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.VERTICAL
-                }
-                addView(departuresList, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    topMargin = dp(if (isCompactLayout()) 12 else 16)
-                })
-            }, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            ))
-        }
+    override fun onStart() {
+        super.onStart()
+        repository.subscribe(observer)
+        handler.post(ticker)
     }
 
-    private fun appHeader(): View {
-        val compact = isCompactLayout()
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            val topContentPadding = dp(if (compact) 4 else 6)
-            setPadding(0, topContentPadding, 0, 0)
-            ViewCompat.setOnApplyWindowInsetsListener(this) { view, insets ->
-                val statusBarTop = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
-                view.setPadding(0, statusBarTop + topContentPadding, 0, 0)
-                insets
-            }
-            ViewCompat.requestApplyInsets(this)
-
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-
-                addView(TextView(this@MainActivity).apply {
-                    text = getString(R.string.app_name)
-                    textSize = if (compact) 22f else 24f
-                    typeface = Typeface.DEFAULT_BOLD
-                    setTextColor(color(R.color.md_text_primary))
-                    includeFontPadding = false
-                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            }, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(if (compact) 34 else 40)
-            ))
-
-            addView(FrameLayout(this@MainActivity).apply {
-                addView(CityTransitIllustrationView(this@MainActivity), FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    dp(if (compact) 84 else 102)
-                ).apply {
-                    gravity = Gravity.TOP
-                })
-
-                addView(routeRow(), FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    gravity = Gravity.TOP
-                    topMargin = dp(if (compact) 54 else 68)
-                })
-            }, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(if (compact) 110 else 134)
-            ))
-        }
+    override fun onStop() {
+        handler.removeCallbacks(ticker)
+        repository.unsubscribe(observer)
+        requestedSelection = null
+        super.onStop()
     }
 
-    private fun routeRow(): View {
-        val compact = isCompactLayout()
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundedBackground(
-                fillColor = color(R.color.md_surface),
-                strokeColor = color(R.color.md_outline),
-                strokeWidth = dp(1),
-                radius = dp(24)
-            )
-            elevation = dp(2).toFloat()
-            setPadding(dp(if (compact) 12 else 16), dp(if (compact) 6 else 8), dp(if (compact) 8 else 10), dp(if (compact) 6 else 8))
-
-            routeButton = Button(this@MainActivity).apply {
-                textSize = if (compact) 18f else 21f
-                isAllCaps = false
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                minWidth = 0
-                minHeight = 0
-                setPadding(0, 0, dp(8), 0)
-                setTextColor(color(R.color.md_text_primary))
-                background = roundedBackground(
-                    fillColor = Color.TRANSPARENT,
-                    radius = dp(14)
-                )
-                setOnClickListener {
-                    swapDirection()
-                }
-            }
-            addView(routeButton, LinearLayout.LayoutParams(0, dp(if (compact) 44 else 48), 1f))
-
-            addView(Button(this@MainActivity).apply {
-                text = "↔"
-                textSize = if (compact) 20f else 22f
-                isAllCaps = false
-                contentDescription = "Promeni smer"
-                minWidth = 0
-                minHeight = 0
-                setPadding(0, 0, 0, 0)
-                setTextColor(color(R.color.md_primary))
-                background = roundedBackground(
-                    fillColor = color(R.color.md_primary_container),
-                    radius = dp(if (compact) 22 else 24)
-                )
-                setOnClickListener {
-                    swapDirection()
-                }
-            }, LinearLayout.LayoutParams(dp(if (compact) 44 else 48), dp(if (compact) 44 else 48)).apply {
-                marginStart = dp(if (compact) 6 else 8)
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("direction", direction.name)
+        outState.putString("day", dayChoice?.name)
+        outState.putString("time", timeChoice.name)
+        outState.putBoolean("follow_first_train", followFirstTrain)
+        selectedTime?.let { outState.putLong("selected_time", it.toEpochMilli()) }
+        currentFeedPosition()?.let { position ->
+            outState.putBundle("feed_position", Bundle().apply {
+                putString("key", position.key)
+                putLong("time", position.time.toEpochMilli())
+                putInt("offset", position.offset)
             })
         }
+        outState.putStringArrayList("expanded", ArrayList(expanded))
+        outState.putBundle("delays", Bundle().apply { delays.forEach(::putInt) })
+        outState.putBundle("remembered", Bundle().apply {
+            rememberedBuses.forEach { (key, values) -> putStringArrayList(key, ArrayList(values)) }
+        })
+        super.onSaveInstanceState(outState)
     }
 
-    private fun dayRow(): View {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            background = roundedBackground(
-                fillColor = "#F7F2FF".toColorInt(),
-                strokeColor = color(R.color.md_outline),
-                strokeWidth = dp(1),
-                radius = dp(20)
-            )
-            setPadding(dp(3), dp(3), dp(3), dp(3))
-
-            todayButton = choiceButton("Radni dan") {
-                selectedServiceDayType = ServiceDayType.Weekday
-                resetSelectedDeparture()
-                refresh()
+    private fun restoreChoices(state: Bundle) {
+        direction = state.getString("direction")?.let(TravelDirection::valueOf) ?: direction
+        dayChoice = state.getString("day")?.let(DayChoice::valueOf)
+        val savedTimeChoice = state.getString("time")
+        timeChoice = when (savedTimeChoice) {
+            "First", "Morning" -> TimeChoice.Morning
+            "Noon" -> TimeChoice.Noon
+            "Afternoon", "Evening", "Late" -> TimeChoice.Evening
+            else -> TimeChoice.Now
+        }
+        followFirstTrain = timeChoice == TimeChoice.Morning && state.getBoolean("follow_first_train", true)
+        val restorePosition = savedTimeChoice == timeChoice.name || savedTimeChoice == null
+        if (restorePosition && timeChoice != TimeChoice.Morning && state.containsKey("selected_time")) {
+            selectedTime = Instant.ofEpochMilli(state.getLong("selected_time"))
+        }
+        state.getBundle("feed_position")?.takeIf { restorePosition }?.let { saved ->
+            saved.getString("key")?.let { key ->
+                retainedPosition = FeedPosition(key, Instant.ofEpochMilli(saved.getLong("time")), saved.getInt("offset"))
+                positionAtSelection = false
             }
-            addView(todayButton, LinearLayout.LayoutParams(0, buttonHeight(), 1f))
+        }
+        expanded += state.getStringArrayList("expanded").orEmpty()
+        state.getBundle("delays")?.let { bundle ->
+            bundle.keySet().forEach { key -> delays[key] = bundle.getInt(key) }
+        }
+        state.getBundle("remembered")?.let { bundle ->
+            bundle.keySet().forEach { key -> rememberedBuses[key] = bundle.getStringArrayList(key).orEmpty().toMutableSet() }
+        }
+    }
 
-            tomorrowButton = choiceButton("Vikend") {
-                selectedServiceDayType = ServiceDayType.Weekend
-                resetSelectedDeparture()
-                refresh()
+    private fun buildScreen(): View {
+        val root = column().apply {
+            setBackgroundColor(getColor(R.color.md_background))
+            setPadding(dp(14), dp(10), dp(14), 0)
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val edges = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            view.setPadding(edges.left + dp(14), edges.top + dp(10), edges.right + dp(14), edges.bottom)
+            insets
+        }
+        val filters = column()
+        val filterPanel = object : ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val maxHeight = View.MeasureSpec.getSize(heightMeasureSpec) * 3 / 5
+                val height = if (View.MeasureSpec.getMode(heightMeasureSpec) == View.MeasureSpec.UNSPECIFIED) {
+                    heightMeasureSpec
+                } else View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, height)
             }
-            addView(tomorrowButton, LinearLayout.LayoutParams(0, buttonHeight(), 1f).apply {
-                marginStart = dp(4)
+        }.apply { addView(filters) }
+        root.addView(filterPanel, fullWidth())
+
+        val heading = row()
+        heading.addView(text(getString(R.string.app_name), 23f, bold = true), weight())
+        refreshButton = button(getString(R.string.refresh_schedules)) {
+            requestedSelection?.let { (direction, date) ->
+                repository.select(direction, date, immediate = true, force = true)
+            }
+        }
+            .apply { minimumWidth = dp(74) }
+        heading.addView(refreshButton)
+        filters.addView(heading)
+
+        routeButton = button("") {
+            direction = if (direction == TravelDirection.FromBelgrade) TravelDirection.ToBelgrade
+                else TravelDirection.FromBelgrade
+            openSelection()
+        }.apply {
+            textSize = 19f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            minimumHeight = dp(52)
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            setPaddingRelative(dp(14), dp(2), dp(9), dp(2))
+            setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.ic_swap_route, 0)
+            compoundDrawablePadding = dp(10)
+            styleButton(this, getColor(R.color.md_surface), getColor(R.color.md_text_primary), 17, outline = true)
+        }
+        filters.addView(routeButton, fullWidth(5))
+
+        val controls = column()
+        filters.addView(controls, fullWidth(10))
+        val days = row().apply {
+            background = rounded(getColor(R.color.md_surface_variant), 18)
+            setPadding(dp(3), dp(2), dp(3), dp(2))
+        }
+        DayChoice.entries.forEach { choice ->
+            val chip = button(choice.label) {
+                val now = Instant.now()
+                dayChoice = if (choice == DayChoice.forDate(now.transitDate())) null else choice
+                openSelection(now, recalculateTime = true)
+            }
+            dayButtons[choice] = chip
+            days.addView(chip, weight())
+        }
+        controls.addView(days, fullWidth())
+        dateLabel = text("", 15f, bold = true).apply { setPadding(dp(3), 0, 0, 0) }
+        controls.addView(dateLabel, fullWidth(9))
+
+        TimeChoice.entries.forEach { choice ->
+            timeButtons[choice] = button(choice.label) {
+                timeChoice = choice
+                openSelection(recalculateTime = true)
+            }.apply { minimumHeight = dp(48) }
+        }
+        controls.addView(TrainJumpButtons(this, timeButtons.values.toList()), fullWidth(5))
+
+        feedLayout = LinearLayoutManager(this)
+        results = RecyclerView(this).apply {
+            layoutManager = feedLayout
+            adapter = feedAdapter
+            itemAnimator = null
+            setPadding(0, dp(12), 0, dp(24))
+            addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                    if (newState != RecyclerView.SCROLL_STATE_IDLE) followFirstTrain = false
+                }
+
+                override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                    if (dy != 0) followFirstTrain = false
+                }
             })
         }
+        root.addView(results, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        return root
     }
 
-    private fun timeRow(): View {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            timeChipsContainer = this
+    private fun openSelection(now: Instant = Instant.now(), recalculateTime: Boolean = false) {
+        if (recalculateTime) selectedTime = null
+        followFirstTrain = timeChoice == TimeChoice.Morning
+        positionAtSelection = true
+        retainedPosition = null
+        results.stopScroll()
+        render(now)
+    }
+
+    private fun currentFeedPosition(): FeedPosition? {
+        if (!results.isLayoutRequested) {
+            val first = feedLayout.findViewByPosition(feedLayout.findFirstVisibleItemPosition())
+            val holder = first?.let { results.getChildViewHolder(it) as? TrainFeedHolder }
+            holder?.train?.let { train ->
+                return FeedPosition(train.key, train.feedTime, feedLayout.getDecoratedTop(holder.itemView) - results.paddingTop)
+            }
         }
+        return retainedPosition
     }
 
-    private fun timeChipRow(presets: List<TimePreset>): View {
-        val compact = isCompactLayout()
-        return HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            clipToPadding = false
-            setPadding(dp(1), 0, dp(1), 0)
-
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-
-                presets.forEachIndexed { index, preset ->
-                    addView(
-                        timeChip(preset.label, selectedTimeMode == preset.mode) {
-                            selectedTimeMode = preset.mode
-                            resetSelectedDeparture()
-                            refresh()
-                        },
-                        LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                            dp(if (compact) 40 else 44)
-                        ).apply {
-                            if (index > 0) marginStart = dp(if (compact) 2 else 4)
-                        }
-                    )
-                }
-            }, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            ))
+    private fun render(now: Instant = Instant.now()) {
+        renderedMinute = now.truncatedTo(ChronoUnit.MINUTES)
+        val today = now.transitDate()
+        val referenceDate = dayChoice?.dateFrom(today) ?: today
+        if (selectedTime?.let { it.transitDate() != referenceDate } == true) {
+            selectedTime = null
+            positionAtSelection = true
+            retainedPosition = null
+            followFirstTrain = timeChoice == TimeChoice.Morning
         }
-    }
+        val position = if (positionAtSelection || followFirstTrain) null else currentFeedPosition()
+        val reference = selectedTime ?: timeChoice.reference(now, referenceDate)
+            .also { selectedTime = it }
+        val selection = ScheduleSelection(direction, referenceDate, today)
+        if (selection != requestedSelection) {
+            val initial = requestedSelection == null
+            requestedSelection = selection
+            repository.select(direction, referenceDate, immediate = initial)
+        }
+        val route = direction.label
+        routeButton.text = buildSpannedString {
+            append(route)
+            val arrow = route.indexOf('→')
+            if (arrow >= 0) {
+                setSpan(ForegroundColorSpan(getColor(R.color.md_primary)), arrow, arrow + 1,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+        routeButton.contentDescription = getString(R.string.change_direction, route)
+        dayButtons.forEach { (choice, chip) ->
+            styleChip(chip, choice == DayChoice.forDate(referenceDate))
+        }
+        timeButtons.forEach { (choice, chip) -> styleChip(chip, choice == timeChoice, outline = true) }
+        val trains = SrbijaVozSchedule.trainsForFeed(data.rail, referenceDate, direction, now)
+        val displayTime = if (timeChoice == TimeChoice.Morning) trains.firstOrNull()?.feedTime ?: reference else reference
+        dateLabel.text = getString(R.string.date_at_time, dateFormat.format(referenceDate), time(displayTime))
+        val checking = data.checking
+        refreshButton.isEnabled = !checking
+        refreshButton.text = getString(if (checking) R.string.checking_schedules else R.string.refresh_schedules)
+        styleButton(refreshButton, getColor(R.color.md_primary_container), getColor(R.color.md_primary_variant), 16)
+        refreshButton.alpha = if (checking) 0.7f else 1f
 
-    private fun refresh() {
-        if (!::departuresList.isInitialized) return
-
-        val target = targetCalendar()
-        val targetMinute = target.get(Calendar.HOUR_OF_DAY) * 60 + target.get(Calendar.MINUTE)
-        val browseResult = scheduleService.browseDepartures(
-            dayType = selectedServiceDayType,
-            direction = selectedDirection,
-            targetMinuteOfDay = targetMinute
-        )
-        val departures = browseResult.departures
-
-        routeButton.text = routeLabel()
-
-        updateChoiceState(todayButton, selectedServiceDayType == ServiceDayType.Weekday)
-        updateChoiceState(tomorrowButton, selectedServiceDayType == ServiceDayType.Weekend)
-        updateTimeChips()
-
-        departuresList.removeAllViews()
-        if (departures.isEmpty()) {
-            selectedDepartureIndex = -1
-            departuresList.addView(sectionTitle(listTitle()))
-            departuresList.addView(departureListCard(emptyList()), sectionLayoutParams(topMargin = dp(8)))
+        val bus = BusScheduleService(data.gtfs.snapshot?.schedule ?: BusTimetable(emptyList()), data.nsmart,
+            JgspSundaySchedule::bundled)
+        if (trains.isEmpty()) {
+            retainedPosition = position
+            feedAdapter.showEmpty(if (data.loadingRail) R.string.loading_trains else R.string.no_train_schedule)
             return
         }
 
-        selectedDepartureIndex = if (selectedDepartureIndex < 0) {
-            browseResult.nearestIndex.coerceIn(0, departures.lastIndex)
-        } else {
-            selectedDepartureIndex.coerceIn(0, departures.lastIndex)
+        val outbound = direction == TravelDirection.FromBelgrade
+        val firstBusDate = if (outbound) referenceDate else referenceDate.minusDays(1)
+        val firstBusTime = firstBusDate.atStartOfDay(BELGRADE_ZONE).toInstant()
+        val lastBusTime = if (outbound) trains.maxOf { train ->
+            train.lastStationTime.plus((delays[train.key] ?: 0).toLong(), ChronoUnit.MINUTES)
+        }.plus(1, ChronoUnit.DAYS) else trains.maxOf { it.lastStationTime }
+        val departures = bus.departures(firstBusTime, lastBusTime, !outbound)
+        feedAdapter.showTrains(trains) { train ->
+            trainCard(train, reference, now, firstBusTime, departures, bus)
         }
-        val selectedDeparture = departures[selectedDepartureIndex]
-
-        departuresList.addView(
-            selectedDepartureCard(
-                item = selectedDeparture,
-                selectedIndex = selectedDepartureIndex,
-                nearestIndex = browseResult.nearestIndex,
-                totalDepartures = departures.size
-            )
-        )
-        departuresList.addView(sectionTitle(listTitle()), sectionLayoutParams(topMargin = dp(14)))
-        departuresList.addView(
-            departureListCard(departures, selectedDepartureIndex),
-            sectionLayoutParams(topMargin = dp(8))
-        )
+        val savedIndex = position?.let { saved -> trains.indexOfFirst { it.key == saved.key } } ?: -1
+        val index = when {
+            savedIndex >= 0 -> savedIndex
+            position != null -> trains.feedPositionAt(position.time)
+            else -> trains.feedPositionAt(reference, timeChoice == TimeChoice.Now && referenceDate == today, delays)
+        }
+        val offset = if (savedIndex >= 0) position?.offset ?: 0 else 0
+        val train = trains[index]
+        retainedPosition = FeedPosition(train.key, train.feedTime, offset)
+        positionAtSelection = false
+        feedLayout.scrollToPositionWithOffset(index, offset)
     }
 
-    private fun selectedDepartureCard(
-        item: UpcomingDeparture,
-        selectedIndex: Int,
-        nearestIndex: Int,
-        totalDepartures: Int
+    private fun trainCard(
+        train: ScheduledTrain,
+        reference: Instant,
+        now: Instant,
+        firstBusTime: Instant,
+        buses: List<ScheduledBus>,
+        busSchedule: BusScheduleService
     ): View {
-        val compact = isCompactLayout()
-        return FrameLayout(this).apply {
-            background = gradientBackground(
-                startColor = "#5E45B8".toColorInt(),
-                endColor = "#9B72F2".toColorInt(),
-                radius = dp(24)
-            )
-            elevation = dp(2).toFloat()
-            minimumHeight = dp(if (compact) 166 else 184)
-
-            addView(HeroBusIllustrationView(this@MainActivity), FrameLayout.LayoutParams(
-                dp(if (compact) 126 else 156),
-                dp(if (compact) 100 else 118)
-            ).apply {
-                gravity = Gravity.TOP or Gravity.END
-                topMargin = dp(if (compact) 14 else 16)
-                marginEnd = dp(if (compact) 6 else 10)
-            })
-
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(if (compact) 14 else 18), dp(if (compact) 14 else 16), dp(if (compact) 14 else 18), dp(if (compact) 14 else 16))
-
-                addView(LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.BOTTOM
-
-                    addView(LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.VERTICAL
-
-                        addView(TextView(this@MainActivity).apply {
-                            text = if (selectedIndex == nearestIndex) "Sledeći autobus" else "Izabrani polazak"
-                            textSize = if (compact) 15f else 16f
-                            typeface = Typeface.DEFAULT_BOLD
-                            setTextColor(color(R.color.md_on_primary))
-                        })
-
-                        addView(TextView(this@MainActivity).apply {
-                            text = item.departure.label
-                            textSize = if (compact) 38f else 42f
-                            typeface = Typeface.DEFAULT_BOLD
-                            includeFontPadding = false
-                            setTextColor(color(R.color.md_on_primary))
-                        }, LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply {
-                            topMargin = dp(if (compact) 5 else 7)
-                        })
-
-                        if (shouldShowRelativeTime()) {
-                            addView(TextView(this@MainActivity).apply {
-                                text = formatWait(item.waitMinutes)
-                                textSize = if (compact) 15f else 16f
-                                typeface = Typeface.DEFAULT_BOLD
-                                setTextColor(color(R.color.md_primary_container))
-                            }, LinearLayout.LayoutParams(
-                                LinearLayout.LayoutParams.WRAP_CONTENT,
-                                LinearLayout.LayoutParams.WRAP_CONTENT
-                            ).apply {
-                                topMargin = dp(2)
-                            })
-                        }
-                    }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-
-                    addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(if (compact) 96 else 122), dp(1)))
-                }, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ))
-
-                if (totalDepartures > 1) {
-                    addView(departureNavigationControls(totalDepartures), LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply {
-                        topMargin = dp(if (compact) 8 else 10)
-                    })
-                }
-            }, FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            ))
+        val outbound = train.trip.direction == TravelDirection.FromBelgrade
+        val manualDelay = delays[train.key] ?: 0
+        val passed = train.hasPassed(now, manualDelay)
+        val inTransit = outbound && train.belgradeTime < now && !passed
+        val delay = if (passed) 0 else manualDelay
+        val remembered = if (passed) emptySet() else rememberedBuses[train.key].orEmpty()
+        val stations = ConnectionCalculator.forTrain(train, buses, firstBusTime, now, manualDelay, remembered)
+        val card = column().apply {
+            background = rounded(getColor(R.color.md_surface), 18,
+                getColor(if (inTransit) R.color.md_primary else R.color.md_outline))
+            setPadding(dp(10), dp(5), dp(10), dp(10))
         }
-    }
-
-    private fun departureNavigationControls(totalDepartures: Int): View {
-        val compact = isCompactLayout()
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-
-            addView(navigationButton(
-                text = "←  Prethodni",
-                enabled = selectedDepartureIndex > 0,
-                contentDescription = "Prethodni polazak"
-            ) {
-                selectedDepartureIndex -= 1
-                refresh()
-            }, LinearLayout.LayoutParams(0, dp(if (compact) 42 else 44), 1f))
-
-            addView(navigationButton(
-                text = "Sledeći  →",
-                enabled = selectedDepartureIndex < totalDepartures - 1,
-                contentDescription = "Sledeći polazak"
-            ) {
-                selectedDepartureIndex += 1
-                refresh()
-            }, LinearLayout.LayoutParams(0, dp(if (compact) 42 else 44), 1f).apply {
-                marginStart = dp(if (compact) 8 else 10)
-            })
+        val name = "${train.trip.category} ${train.trip.number}"
+        val belgrade = getString(if (outbound) R.string.departure_from_belgrade else R.string.arrival_in_belgrade,
+            datedTime(train.belgradeTime, reference))
+        val transit = when {
+            passed -> getString(R.string.train_passed)
+            inTransit -> getString(R.string.in_transit)
+            else -> null
         }
-    }
-
-    private fun departureListCard(
-        items: List<UpcomingDeparture>,
-        selectedIndex: Int = 0
-    ): View {
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBackground(
-                fillColor = color(R.color.md_surface),
-                strokeColor = color(R.color.md_outline),
-                strokeWidth = dp(1),
-                radius = dp(18)
-            )
-            elevation = dp(1).toFloat()
-            setPadding(0, dp(5), 0, dp(5))
-
-            if (items.isEmpty()) {
-                addView(emptyDeparturesMessage())
-                return@apply
+        val chevron = ImageView(this).apply {
+            setImageResource(R.drawable.ic_expand_more)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val titleRow = row().apply {
+            addView(text(name, 15f, secondary = true).apply { useWeight(500) }, weight())
+            transit?.let { label ->
+                addView(text(label, 12f, bold = true).apply {
+                    setTextColor(getColor(if (passed) R.color.md_text_secondary else R.color.md_primary_variant))
+                    setPadding(dp(7), dp(3), dp(7), dp(3))
+                    maxWidth = dp(resources.configuration.screenWidthDp / 2)
+                    background = rounded(getColor(if (passed) R.color.md_surface_variant else R.color.md_primary_container), 8)
+                }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(5) })
             }
+            addView(chevron, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginStart = dp(8) })
+        }
+        val header = column().apply {
+            minimumHeight = dp(48)
+            isFocusable = true
+            setPadding(dp(3), dp(4), dp(3), dp(3))
+            background = RippleDrawable(ColorStateList.valueOf(0x246750A4),
+                rounded(getColor(R.color.md_surface), 10), null)
+            contentDescription = listOfNotNull(name, train.trip.direction.label, belgrade, transit).joinToString(". ")
+            titleRow.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            addView(titleRow, fullWidth())
+            addView(trainRoute(train, reference).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            }, fullWidth(4))
+        }
+        ViewCompat.setAccessibilityDelegate(header, object : AccessibilityDelegateCompat() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfoCompat) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = Button::class.java.name
+            }
+        })
+        card.addView(header, fullWidth())
+        val details = column()
+        card.addView(details, fullWidth(4))
+        val visibleBuses = mutableSetOf<String>()
 
-            addView(MaxHeightScrollView(this@MainActivity, dp(if (isCompactLayout()) 230 else 250)).apply {
-                isNestedScrollingEnabled = true
-                val listContent = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(if (isCompactLayout()) 6 else 8), 0, dp(if (isCompactLayout()) 6 else 8), 0)
+        fun showDetails() {
+            val isExpanded = train.key in expanded
+            chevron.rotation = if (isExpanded) 180f else 0f
+            ViewCompat.setStateDescription(header, getString(if (isExpanded) R.string.train_expanded else R.string.train_collapsed))
+            ViewCompat.replaceAccessibilityAction(header, AccessibilityNodeInfoCompat.AccessibilityActionCompat.ACTION_CLICK,
+                getString(if (isExpanded) R.string.collapse_train else R.string.expand_train)) { view, _ ->
+                view.performClick()
+            }
+            details.removeAllViews()
+            visibleBuses.clear()
+            stations.entries.sortedBy { train.stationTimes.getValue(it.key) }.forEachIndexed { index, (station, connections) ->
+                val missed = if (isExpanded) connections.missed else connections.missed.filter {
+                    it.bus.key in remembered && it.minutes < it.bus.trip.line.shortWaitMinutes.first
+                }
+                val shown = (connections.primary + missed + if (isExpanded) connections.extra else emptyList())
+                    .sortedBy { it.bus.departure }
+                shown.filter { it.available }.mapTo(visibleBuses) { it.bus.key }
+                details.addView(stationSection(train, station, reference, shown, busSchedule, delay, isExpanded,
+                    connections.scheduledOnly, connections.scheduledOnly && !passed),
+                    fullWidth(if (index == 0) 0 else 7))
+            }
+            if (outbound && !passed && (isExpanded || delay > 0)) {
+                details.addView(delayControls(train.key, delay, visibleBuses), fullWidth(5))
+            }
+            if (!isExpanded && stations.values.any { it.extra.isNotEmpty() }) {
+                val more = button(getString(R.string.more_departures)) {
+                    if (details.findFocus() != null) header.requestFocus()
+                    header.performClick()
+                }.apply {
+                    minimumHeight = dp(48)
+                    setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, R.drawable.ic_expand_more, 0)
+                    compoundDrawablePadding = dp(4)
+                    styleButton(this, getColor(R.color.md_surface), getColor(R.color.md_primary_variant), 10)
+                }
+                details.addView(more, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.CENTER_HORIZONTAL })
+            }
+        }
+        header.setOnClickListener {
+            if (!expanded.add(train.key)) expanded.remove(train.key)
+            showDetails()
+        }
+        showDetails()
+        return card
+    }
 
-                    items.forEachIndexed { index, item ->
-                        if (index > 0) {
-                            addView(divider())
-                        }
-                        addView(departureRow(item, selected = index == selectedIndex) {
-                            selectedDepartureIndex = index
-                            refresh()
-                        })
+    private fun trainRoute(train: ScheduledTrain, reference: Instant): View {
+        val outbound = train.trip.direction == TravelDirection.FromBelgrade
+        val clock = trainTime(train.belgradeTime, reference, departure = outbound)
+        val noviSad = text(getString(R.string.novi_sad), 16f, secondary = true)
+        val arrow = routeArrow()
+        if (outbound) {
+            val origin = fittingRow(clock, stationName(getString(R.string.belgrade)), gap = 8)
+            val destination = row().apply {
+                addView(arrow, LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(4) })
+                addView(noviSad)
+            }
+            return fittingRow(origin, destination, gap = 8, alignTrailing = true)
+        }
+
+        val origin = row().apply {
+            addView(noviSad)
+            addView(arrow, LinearLayout.LayoutParams(0, dp(16), 1f).apply { marginStart = dp(8) })
+        }
+        clock.gravity = Gravity.END
+        val destination = column().apply {
+            gravity = Gravity.END
+            addView(clock)
+            addView(text(getString(R.string.belgrade_arrival_label), 14f, secondary = true))
+        }
+        return fittingRow(origin, destination, gap = 8, alignTrailing = true,
+            leadingMinimumWidth = naturalWidth(noviSad) + dp(32))
+    }
+
+    private fun routeArrow() = object : View(this) {
+        private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = getColor(R.color.md_text_secondary)
+            strokeWidth = resources.displayMetrics.density * 1.25f
+            strokeCap = Paint.Cap.ROUND
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (width < dp(8)) return
+            val center = width / 2f
+            val halfLength = minOf((width - dp(2)) / 2f, dp(60).toFloat())
+            val end = center + halfLength
+            val middle = height / 2f
+            val head = dp(4).toFloat()
+            canvas.drawLine(center - halfLength, middle, end, middle, stroke)
+            canvas.drawLine(end - head, middle - head, end, middle, stroke)
+            canvas.drawLine(end - head, middle + head, end, middle, stroke)
+        }
+    }
+
+    private fun delayControls(key: String, delay: Int, visibleBuses: Set<String>): View = row().apply {
+        addView(text(getString(R.string.train_delay, delay), 13f, bold = true), weight())
+        addView(button("−5") { adjustDelay(key, -5, visibleBuses) }.apply {
+            contentDescription = getString(R.string.reduce_delay)
+            isEnabled = delay > 0
+            alpha = if (isEnabled) 1f else 0.45f
+        })
+        addView(button("+5") { adjustDelay(key, 5, visibleBuses) }.apply {
+            contentDescription = getString(R.string.increase_delay)
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(4) })
+    }
+
+    private fun stationSection(
+        train: ScheduledTrain,
+        station: Station,
+        reference: Instant,
+        connections: List<BusConnection>,
+        busSchedule: BusScheduleService,
+        delay: Int,
+        expanded: Boolean,
+        scheduledOnly: Boolean,
+        showPastLabel: Boolean
+    ): View = column().apply {
+        background = rounded(getColor(R.color.md_surface_variant), 13)
+        setPadding(dp(11), dp(9), dp(11), dp(9))
+        val outbound = train.trip.direction == TravelDirection.FromBelgrade
+        val instant = train.stationTimes.getValue(station)
+        val adjusted = instant.plus(delay.toLong(), ChronoUnit.MINUTES)
+        val timeDescription = when {
+            !outbound -> R.string.station_departure
+            delay > 0 -> R.string.estimated_station_arrival
+            else -> R.string.station_arrival
+        }
+        val clock = trainTime(adjusted, reference, departure = !outbound).apply {
+            contentDescription = getString(timeDescription, datedTime(adjusted, reference))
+        }
+        val stationTitle = column().apply {
+            addView(stationName(station.label))
+            if (delay > 0) {
+                addView(numberText(getString(R.string.scheduled_time, datedTime(instant, reference)), 12f,
+                    secondary = true))
+            }
+            if (showPastLabel) {
+                addView(text(getString(R.string.train_passed), 12f, secondary = true))
+            }
+        }
+        val stationHeading = fittingRow(clock, stationTitle, gap = 8)
+        val stationHeader = fittingRow(stationHeading, journeyDuration(train.journeyMinutesAt(station)),
+            gap = 8, alignTrailing = true)
+        addView(stationHeader, fullWidth())
+        if (connections.isNotEmpty()) {
+            addView(View(this@MainActivity).apply { setBackgroundColor(getColor(R.color.md_outline)) },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply { topMargin = dp(7) })
+        }
+        if (connections.isEmpty()) {
+            val towardsStation = train.trip.direction == TravelDirection.ToBelgrade
+            val message = if (!busSchedule.hasSchedule(instant.transitDate(), towardsStation)) R.string.no_bus_schedule
+                else R.string.no_connections
+            addView(text(getString(message), 12f, secondary = true), fullWidth(5))
+        }
+        connections.forEachIndexed { index, connection ->
+            addView(busRow(connection, reference, expanded, scheduledOnly), fullWidth(if (index == 0) 5 else 2))
+        }
+    }
+
+    private fun journeyDuration(minutes: Long): View {
+        val hours = minutes / 60
+        val remainingMinutes = minutes % 60
+        val label = when {
+            hours == 0L -> getString(R.string.journey_duration_minutes, remainingMinutes)
+            remainingMinutes == 0L -> getString(R.string.journey_duration_hours, hours)
+            else -> getString(R.string.journey_duration_hours_minutes, hours, remainingMinutes)
+        }
+        return numberText(label, 13f, secondary = true, fontWeight = 500).apply {
+            setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.ic_journey_clock, 0, 0, 0)
+            compoundDrawablePadding = dp(4)
+            contentDescription = getString(R.string.scheduled_journey_duration, label)
+        }
+    }
+
+    private fun busRow(connection: BusConnection, reference: Instant, expanded: Boolean, scheduledOnly: Boolean): View = column().apply {
+        val trip = connection.bus.trip
+        val departure = connection.bus.departure
+        val arrival = connection.estimatedArrival
+        val shortTransfer = arrival != null && !connection.available
+        val mutedDeparture = scheduledOnly || connection.departedFromOrigin || (arrival == null && !connection.available)
+        val aliLine = getString(R.string.alibegovac_line)
+        val lineLabel = if (trip.line == BusLine.Alibegovac) aliLine else trip.line.label
+        val muted = getColor(R.color.transfer_missed_text)
+        val departureTime = numberText(time(departure), 18f, fontWeight = 600).apply {
+            if (mutedDeparture) setTextColor(muted)
+        }
+        val departureClock = timeAndDate(departure, reference, departureTime)
+        val times = if (arrival == null) departureClock else {
+            val estimate = timeAndDate(arrival, reference,
+                numberText(getString(R.string.bus_arrival_estimate_suffix, time(arrival)), 16f, secondary = true))
+            estimate.contentDescription = getString(R.string.bus_arrival_estimate_suffix, datedTime(arrival, reference))
+            fittingRow(departureClock, estimate, gap = 6)
+        }
+        val line = text(lineLabel, 14f, bold = true).apply {
+            setTextColor(if (mutedDeparture) muted else getColor(R.color.md_primary_variant))
+        }
+        val lineWidth = maxOf(dp(52), ceil(line.paint.measureText(aliLine)).toInt() + dp(8))
+        val lineAndTimes = row().apply {
+            gravity = Gravity.TOP
+            addView(line, LinearLayout.LayoutParams(lineWidth, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(times, weight())
+        }
+        val interval = when {
+            connection.available || arrival != null -> getString(R.string.transfer_minutes, connection.minutes)
+            scheduledOnly -> getString(R.string.scheduled_connection_too_short)
+            else -> getString(R.string.missed_connection)
+        }
+        val wait = numberText(interval, 14f, secondary = true, fontWeight = 500).apply {
+            gravity = Gravity.END
+            when {
+                connection.isShortWait -> setTextColor(getColor(R.color.transfer_short_wait))
+                arrival == null && connection.available -> setTextColor(getColor(R.color.transfer_buffer))
+                shortTransfer -> setTextColor(getColor(R.color.schedule_warning))
+                scheduledOnly -> setTextColor(muted)
+                !connection.available -> setTextColor(getColor(R.color.schedule_warning))
+                connection.departedFromOrigin -> setTextColor(muted)
+                arrival != null -> setTextColor(getColor(R.color.transfer_buffer))
+            }
+            if (connection.available || arrival != null) {
+                val description = when {
+                    connection.isShortWait -> R.string.short_wait_minutes
+                    arrival == null -> R.string.wait_minutes
+                    else -> R.string.buffer_minutes
+                }
+                contentDescription = getString(description, connection.minutes)
+            }
+        }
+        addView(fittingRow(lineAndTimes, wait, gap = 6, alignTrailing = true,
+            leadingMinimumWidth = lineWidth + naturalWidth(departureClock)).apply {
+            gravity = Gravity.TOP
+            minimumHeight = dp(28)
+        }, fullWidth())
+        val stop = when {
+            trip.line == BusLine.Alibegovac && !expanded -> null
+            trip.towardsStation && trip.line == BusLine.Alibegovac ->
+                getString(R.string.stop_to_stop, trip.stopName, trip.stationStopName)
+            trip.towardsStation || trip.line == BusLine.Alibegovac -> trip.stopName
+            else -> null
+        }
+        stop?.let {
+            addView(text(it.replace("-", "-\u200B"), 13f, secondary = true).apply {
+                contentDescription = it
+                if (mutedDeparture) setTextColor(muted)
+            }, fullWidth())
+        }
+        if (shortTransfer) {
+            addView(text(getString(R.string.short_transfer), 12f, secondary = true).apply {
+                setTextColor(getColor(R.color.schedule_warning))
+            }, fullWidth())
+        }
+        if (connection.departedFromOrigin) {
+            addView(text(getString(R.string.bus_departed_from_origin), 12f, secondary = true), fullWidth())
+        }
+    }
+
+    private fun emptyState(message: Int): View = text(getString(message), 15f, secondary = true).apply {
+        background = rounded(getColor(R.color.md_surface), 17, getColor(R.color.md_outline))
+        setPadding(dp(12), dp(14), dp(12), dp(14))
+    }
+
+    private fun adjustDelay(key: String, increment: Int, visibleBuses: Set<String>) {
+        if (increment > 0) rememberedBuses.getOrPut(key, ::mutableSetOf).addAll(visibleBuses)
+        val updated = ((delays[key] ?: 0) + increment).coerceAtLeast(0)
+        if (updated == 0) {
+            delays.remove(key)
+            rememberedBuses.remove(key)
+        } else delays[key] = updated
+        render()
+    }
+
+    private fun datedTime(instant: Instant, reference: Instant): String {
+        val date = instant.transitDate()
+        return if (date == reference.transitDate()) time(instant)
+        else getString(R.string.time_on_date, time(instant), shortDateFormat.format(date))
+    }
+
+    private fun time(instant: Instant): String = timeFormat.format(instant.atZone(BELGRADE_ZONE))
+
+    private fun trainTime(instant: Instant, reference: Instant, departure: Boolean) =
+        timeAndDate(instant, reference,
+            numberText(time(instant), 30f, secondary = !departure, fontWeight = if (departure) 700 else 600))
+
+    private fun timeAndDate(instant: Instant, reference: Instant, digits: TextView) = column().apply {
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+        contentDescription = datedTime(instant, reference)
+        digits.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        addView(digits, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT))
+        val date = instant.transitDate()
+        if (date != reference.transitDate()) {
+            addView(numberText(shortDateFormat.format(date), 12f, secondary = true).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+    }
+
+    private fun stationName(label: String) = text(label, 19f).apply { useWeight(600) }
+
+    private fun numberText(value: String, size: Float, secondary: Boolean = false, fontWeight: Int = 400) =
+        text(value, size, secondary = secondary).apply {
+            fontFeatureSettings = "tnum"
+            includeFontPadding = false
+            if (fontWeight != 400) useWeight(fontWeight)
+        }
+
+    private fun TextView.useWeight(fontWeight: Int) {
+        typeface = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> Typeface.create(Typeface.DEFAULT, fontWeight, false)
+            fontWeight >= 700 -> Typeface.DEFAULT_BOLD
+            else -> Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+    }
+
+    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+    private fun row() = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+
+    private fun naturalWidth(view: View): Int {
+        val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        view.measure(unspecified, unspecified)
+        return view.measuredWidth
+    }
+
+    // Keep related values on one row where they fit and stack them at larger font scales.
+    private fun fittingRow(
+        leading: View,
+        trailing: View,
+        gap: Int,
+        alignTrailing: Boolean = false,
+        leadingMinimumWidth: Int? = null
+    ): LinearLayout = object : LinearLayout(this) {
+        private var stacked: Boolean? = null
+
+        init {
+            gravity = Gravity.CENTER_VERTICAL
+            isBaselineAligned = false
+            addView(leading)
+            addView(trailing)
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val stack = MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED &&
+                (leadingMinimumWidth ?: naturalWidth(leading)) + dp(gap) + naturalWidth(trailing) >
+                MeasureSpec.getSize(widthMeasureSpec)
+            if (stacked != stack) {
+                stacked = stack
+                orientation = if (stack) VERTICAL else HORIZONTAL
+                leading.layoutParams = when {
+                    stack -> fullWidth()
+                    alignTrailing -> weight()
+                    else -> LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+                }
+                trailing.layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    if (stack) {
+                        gravity = if (alignTrailing) Gravity.END else Gravity.START
+                        topMargin = dp(2)
+                    } else {
+                        marginStart = dp(gap)
                     }
                 }
-                addView(listContent, FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT
-                ))
-                post {
-                    val selectedRow = listContent.getChildAt(selectedIndex * 2) ?: return@post
-                    val centeredScrollY = selectedRow.top - (height - selectedRow.height) / 2
-                    val maxScrollY = (listContent.height - height).coerceAtLeast(0)
-                    scrollTo(0, centeredScrollY.coerceIn(0, maxScrollY))
-                }
-            }, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ))
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         }
     }
 
-    private fun departureRow(
-        item: UpcomingDeparture,
-        selected: Boolean,
-        onClick: () -> Unit
-    ): View {
-        val compact = isCompactLayout()
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            isClickable = true
-            isFocusable = true
-            background = roundedBackground(
-                fillColor = if (selected) "#F1EAFF".toColorInt() else Color.TRANSPARENT,
-                strokeColor = if (selected) "#E4D9FA".toColorInt() else null,
-                strokeWidth = if (selected) dp(1) else 0,
-                radius = dp(12)
-            )
-            minimumHeight = dp(if (compact) 48 else 52)
-            setPadding(dp(if (compact) 10 else 12), dp(if (compact) 7 else 8), dp(if (compact) 8 else 10), dp(if (compact) 7 else 8))
-            setOnClickListener { onClick() }
+    private fun fullWidth(top: Int = 0) =
+        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            .apply { topMargin = dp(top) }
 
-            addView(TextView(this@MainActivity).apply {
-                text = item.departure.label
-                textSize = if (compact) 20f else 21f
-                typeface = Typeface.DEFAULT_BOLD
-                includeFontPadding = false
-                setTextColor(color(if (selected) R.color.md_primary else R.color.md_text_primary))
-            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+    private fun weight() = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
 
-            if (shouldShowRelativeTime()) {
-                addView(TextView(this@MainActivity).apply {
-                    text = formatWait(item.waitMinutes)
-                    textSize = if (compact) 15f else 16f
-                    gravity = Gravity.END
-                    typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                    setTextColor(color(if (selected) R.color.md_primary else R.color.md_text_secondary))
-                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            }
+    private fun text(value: String, size: Float, bold: Boolean = false, secondary: Boolean = false) =
+        TextView(this).apply {
+            text = value
+            textSize = size
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+            setTextColor(getColor(if (secondary) R.color.md_text_secondary else R.color.md_text_primary))
+        }
 
-            addView(TextView(this@MainActivity).apply {
-                text = "›"
-                textSize = if (compact) 26f else 28f
-                gravity = Gravity.CENTER
-                includeFontPadding = false
-                setTextColor(color(if (selected) R.color.md_primary else R.color.md_text_secondary))
-            }, LinearLayout.LayoutParams(dp(if (compact) 22 else 24), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = dp(4)
+    private fun button(label: String, action: () -> Unit) = Button(this).apply {
+        text = label
+        textSize = 13f
+        isAllCaps = false
+        minWidth = 0
+        minimumWidth = dp(48)
+        minimumHeight = dp(44)
+        setPadding(dp(8), dp(2), dp(8), dp(2))
+        setOnClickListener { action() }
+        stateListAnimator = null
+        styleButton(this, getColor(R.color.md_surface_variant), getColor(R.color.md_primary_variant), 13)
+    }
+
+    private fun styleChip(button: Button, selection: Boolean, outline: Boolean = false) {
+        button.isSelected = selection
+        val fill = if (selection) R.color.md_primary else if (outline) R.color.md_surface else R.color.md_surface_variant
+        styleButton(button, getColor(fill),
+            getColor(if (selection) R.color.md_on_primary else R.color.md_text_primary), 14, outline && !selection)
+        button.typeface = if (selection) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+    }
+
+    private fun styleButton(button: Button, fill: Int, foreground: Int, radius: Int, outline: Boolean = false) {
+        button.setTextColor(foreground)
+        button.background = RippleDrawable(ColorStateList.valueOf(0x246750A4),
+            rounded(fill, radius, getColor(R.color.md_outline).takeIf { outline }), null)
+    }
+
+    private fun rounded(fill: Int, radius: Int, border: Int? = null) = GradientDrawable().apply {
+        setColor(fill)
+        cornerRadius = dp(radius).toFloat()
+        border?.let { setStroke(dp(1), it) }
+    }
+
+    private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
+
+    private data class FeedPosition(val key: String, val time: Instant, val offset: Int)
+
+    private data class ScheduleSelection(val direction: TravelDirection, val date: LocalDate, val today: LocalDate)
+
+    private class TrainFeedHolder(val container: FrameLayout) : RecyclerView.ViewHolder(container) {
+        var train: ScheduledTrain? = null
+    }
+
+    private inner class TrainFeedAdapter : RecyclerView.Adapter<TrainFeedHolder>() {
+        private var trains = emptyList<ScheduledTrain>()
+        private var emptyMessage = R.string.loading_trains
+        private lateinit var createCard: (ScheduledTrain) -> View
+
+        fun showTrains(items: List<ScheduledTrain>, createCard: (ScheduledTrain) -> View) {
+            trains = items
+            this.createCard = createCard
+            notifyDataSetChanged()
+        }
+
+        fun showEmpty(message: Int) {
+            trains = emptyList()
+            emptyMessage = message
+            notifyDataSetChanged()
+        }
+
+        override fun getItemCount(): Int = trains.size.coerceAtLeast(1)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): TrainFeedHolder =
+            TrainFeedHolder(FrameLayout(parent.context).apply {
+                layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(9) }
             })
+
+        override fun onBindViewHolder(holder: TrainFeedHolder, position: Int) {
+            val train = trains.getOrNull(position)
+            holder.train = train
+            holder.container.removeAllViews()
+            val card = if (train == null) emptyState(emptyMessage) else createCard(train)
+            holder.container.addView(card, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT))
         }
     }
 
-    private fun navigationButton(
-        text: String,
-        enabled: Boolean,
-        contentDescription: String,
-        onClick: () -> Unit
-    ): Button {
-        val compact = isCompactLayout()
-        return Button(this).apply {
-            this.text = text
-            this.contentDescription = contentDescription
-            textSize = if (compact) 10.5f else 11.5f
-            isAllCaps = false
-            isEnabled = enabled
-            alpha = if (enabled) 1f else 0.45f
-            minWidth = 0
-            minHeight = 0
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(if (compact) 6 else 8), 0, dp(if (compact) 6 else 8), 0)
-            setTextColor(color(R.color.md_primary))
-            background = roundedBackground(
-                fillColor = "#F5EFFF".toColorInt(),
-                radius = dp(14)
-            )
-            setOnClickListener {
-                if (enabled) {
-                    onClick()
-                }
-            }
-        }
+    private enum class TimeChoice(val label: String, private val fixedTime: LocalTime? = null) {
+        Now("Sada"),
+        Morning("Jutro", LocalTime.MIDNIGHT),
+        Noon("Podne", LocalTime.NOON),
+        Evening("Veče", LocalTime.of(18, 0));
+
+        fun reference(now: Instant, date: LocalDate): Instant =
+            fixedTime?.let(date::atTransitTime) ?: if (date == now.transitDate()) now
+                else date.atTransitTime(now.atZone(BELGRADE_ZONE).toLocalTime().truncatedTo(ChronoUnit.MINUTES))
     }
 
-    private fun gradientBackground(
-        startColor: Int,
-        endColor: Int,
-        radius: Int
-    ) = GradientDrawable(
-        GradientDrawable.Orientation.TL_BR,
-        intArrayOf(startColor, endColor)
-    ).apply {
-        cornerRadius = radius.toFloat()
-    }
-
-    private fun emptyDeparturesMessage(): View {
-        return TextView(this).apply {
-            text = getString(R.string.empty_departures)
-            textSize = 16f
-            gravity = Gravity.CENTER
-            setTextColor(color(R.color.md_text_secondary))
-            setPadding(dp(16), dp(18), dp(16), dp(18))
-        }
-    }
-
-    private fun sectionTitle(text: String): View {
-        return TextView(this).apply {
-            this.text = text
-            textSize = 17f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(color(R.color.md_text_primary))
-            setPadding(dp(4), 0, dp(4), 0)
-        }
-    }
-
-    private fun divider(): View {
-        return View(this).apply {
-            setBackgroundColor(color(R.color.md_outline))
-        }.also {
-            it.layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(1)
-            )
-        }
-    }
-
-    private fun sectionLayoutParams(topMargin: Int): LinearLayout.LayoutParams {
-        return LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            this.topMargin = topMargin
-        }
-    }
-
-    private fun targetCalendar(): Calendar {
-        return Calendar.getInstance().apply {
-            when (val mode = selectedTimeMode) {
-                TimeMode.Now -> Unit
-                TimeMode.Plus1h -> add(Calendar.HOUR_OF_DAY, 1)
-                TimeMode.First -> {
-                    set(Calendar.HOUR_OF_DAY, 3)
-                    set(Calendar.MINUTE, 0)
-                }
-                is TimeMode.Fixed -> {
-                    set(Calendar.HOUR_OF_DAY, mode.hour)
-                    set(Calendar.MINUTE, mode.minute)
-                }
-            }
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
-        }
-    }
-
-    private fun swapDirection() {
-        selectedDirection = if (selectedDirection == Direction.Center) {
-            Direction.Petrovaradin
-        } else {
-            Direction.Center
-        }
-        resetSelectedDeparture()
-        refresh()
-    }
-
-    private fun routeLabel(): String {
-        return if (selectedDirection == Direction.Center) {
-            "Centar → Petrovaradin"
-        } else {
-            "Petrovaradin → Centar"
-        }
-    }
-
-    private fun listTitle(): String {
-        return if (selectedServiceDayType == ServiceDayType.Weekday) "Polasci radnim danom" else "Polasci vikendom"
-    }
-
-    private fun resetSelectedDeparture() {
-        selectedDepartureIndex = -1
-    }
-
-    private fun updateTimeChips() {
-        if (!::timeChipsContainer.isInitialized) return
-
-        timeChipsContainer.removeAllViews()
-        timePresetRows().forEachIndexed { index, presets ->
-            timeChipsContainer.addView(timeChipRow(presets), LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                if (index > 0) topMargin = dp(if (isCompactLayout()) 6 else 8)
-            })
-        }
-    }
-
-    private fun timePresetRows(): List<List<TimePreset>> {
-        val firstRow = listOf(
-            TimePreset("Sada", TimeMode.Now),
-            TimePreset("+1 h", TimeMode.Plus1h),
-            TimePreset("Prvi", TimeMode.First),
-            TimePreset("Jutro", TimeMode.Fixed(7, 0))
-        )
-        val secondRow = listOf(
-            TimePreset("Podne", TimeMode.Fixed(12, 0)),
-            TimePreset("Popodne", TimeMode.Fixed(16, 0)),
-            TimePreset("Veče", TimeMode.Fixed(18, 0)),
-            TimePreset("Kasno", TimeMode.Fixed(21, 0))
-        )
-
-        return listOf(firstRow, secondRow)
-    }
-
-    private fun timeChip(text: String, selected: Boolean, onClick: () -> Unit): Button {
-        val compact = isCompactLayout()
-        return Button(this).apply {
-            this.text = text
-            textSize = if (compact) 13f else 14f
-            isAllCaps = false
-            minWidth = 0
-            minHeight = 0
-            typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-            elevation = if (selected) dp(1).toFloat() else 0f
-            setPadding(dp(if (compact) 5 else 8), 0, dp(if (compact) 5 else 8), 0)
-            setTextColor(color(if (selected) R.color.md_on_primary else R.color.md_text_primary))
-            background = if (selected) {
-                roundedBackground(fillColor = "#6E55CC".toColorInt(), radius = dp(if (compact) 20 else 22))
-            } else {
-                roundedBackground(
-                    fillColor = "#FFFCFF".toColorInt(),
-                    strokeColor = "#E9E0F7".toColorInt(),
-                    strokeWidth = dp(1),
-                    radius = dp(if (compact) 20 else 22)
-                )
-            }
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun choiceButton(text: String, onClick: () -> Unit): Button {
-        val compact = isCompactLayout()
-        return Button(this).apply {
-            this.text = text
-            textSize = if (compact) 13f else 14f
-            isAllCaps = false
-            minWidth = 0
-            minHeight = 0
-            setPadding(dp(if (compact) 6 else 8), 0, dp(if (compact) 6 else 8), 0)
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun updateChoiceState(button: Button, selected: Boolean) {
-        button.isSelected = selected
-        button.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-        button.alpha = 1f
-        button.elevation = 0f
-        button.setTextColor(color(if (selected) R.color.md_on_primary else R.color.md_text_primary))
-        button.background = if (selected) {
-            roundedBackground(fillColor = "#6E55CC".toColorInt(), radius = dp(if (isCompactLayout()) 16 else 17))
-        } else {
-            roundedBackground(
-                fillColor = Color.TRANSPARENT,
-                radius = dp(if (isCompactLayout()) 16 else 17)
-            )
-        }
-    }
-
-    private fun shouldShowRelativeTime(): Boolean {
-        return selectedTimeMode == TimeMode.Now
-    }
-
-    private fun roundedBackground(
-        fillColor: Int,
-        strokeColor: Int? = null,
-        strokeWidth: Int = 0,
-        radius: Int
-    ) = GradientDrawable().apply {
-        setColor(fillColor)
-        if (strokeColor != null && strokeWidth > 0) {
-            setStroke(strokeWidth, strokeColor)
-        }
-        cornerRadius = radius.toFloat()
-    }
-
-    private fun formatWait(minutes: Int): String {
-        if (minutes < 0) return formatElapsed(-minutes)
-        if (minutes < 60) return "za $minutes min"
-
-        val hours = minutes / 60
-        val remainingMinutes = minutes % 60
-        return if (remainingMinutes == 0) {
-            "za ${hours}h"
-        } else {
-            "za ${hours}h ${remainingMinutes}m"
-        }
-    }
-
-    private fun formatElapsed(minutes: Int): String {
-        if (minutes < 60) return "pre $minutes min"
-
-        val hours = minutes / 60
-        val remainingMinutes = minutes % 60
-        return if (remainingMinutes == 0) {
-            "pre ${hours}h"
-        } else {
-            "pre ${hours}h ${remainingMinutes}m"
-        }
-    }
-
-    private fun buttonHeight(): Int = dp(if (isCompactLayout()) 42 else 48)
-
-    private fun color(resId: Int): Int {
-        return getColor(resId)
-    }
-
-    private fun dp(value: Int): Int {
-        return (value * resources.displayMetrics.density).toInt()
-    }
-
-    private fun screenHorizontalPadding(): Int {
-        return dp(if (isCompactLayout()) 12 else 16)
-    }
-
-    private fun isCompactLayout(): Boolean {
-        return resources.configuration.screenWidthDp < 390
-    }
-
-    private fun currentServiceDayType(): ServiceDayType {
-        return when (Calendar.getInstance().get(Calendar.DAY_OF_WEEK)) {
-            Calendar.SATURDAY, Calendar.SUNDAY -> ServiceDayType.Weekend
-            else -> ServiceDayType.Weekday
-        }
-    }
-
-    private data class TimePreset(
-        val label: String,
-        val mode: TimeMode
-    )
-
-    private sealed class TimeMode {
-        data object Now : TimeMode()
-        data object Plus1h : TimeMode()
-        data object First : TimeMode()
-        data class Fixed(val hour: Int, val minute: Int) : TimeMode()
-    }
-
-    private class MaxHeightScrollView(
-        context: Context,
-        private val maxHeightPx: Int
-    ) : ScrollView(context) {
-        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val cappedHeightSpec = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
-            super.onMeasure(widthMeasureSpec, cappedHeightSpec)
-        }
-    }
-
-    private class HeroBusIllustrationView(context: Context) : View(context) {
-        private val density = resources.displayMetrics.density
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-        }
-        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        private val rect = RectF()
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-
-            val w = width.toFloat()
-            val h = height.toFloat()
-            val roadY = h * 0.82f
-
-            fillPaint.color = Color.argb(22, 255, 255, 255)
-            canvas.drawCircle(w * 0.90f, h * 0.64f, dp(16).toFloat(), fillPaint)
-            rect.set(w * 0.87f, h * 0.66f, w * 0.93f, h * 0.90f)
-            canvas.drawRoundRect(
-                rect,
-                dp(12).toFloat(),
-                dp(12).toFloat(),
-                fillPaint
-            )
-
-            strokePaint.color = Color.argb(62, 255, 255, 255)
-            strokePaint.strokeWidth = dp(2).toFloat()
-            canvas.drawLine(w * 0.12f, roadY, w * 0.96f, roadY, strokePaint)
-            canvas.drawLine(w * 0.42f, roadY + dp(9), w * 0.66f, roadY + dp(9), strokePaint)
-
-            drawBusStop(canvas, w * 0.88f, h * 0.21f)
-            drawBus(canvas, w * 0.23f, h * 0.24f, w * 0.48f, h * 0.57f)
-        }
-
-        private fun drawBus(canvas: Canvas, left: Float, top: Float, width: Float, height: Float) {
-            fillPaint.color = Color.argb(52, 255, 255, 255)
-            rect.set(left, top, left + width, top + height)
-            canvas.drawRoundRect(
-                rect,
-                dp(12).toFloat(),
-                dp(12).toFloat(),
-                fillPaint
-            )
-
-            fillPaint.color = Color.argb(44, 94, 69, 184)
-            rect.set(left + dp(12), top + dp(9), left + width - dp(12), top + height * 0.48f)
-            canvas.drawRoundRect(
-                rect,
-                dp(5).toFloat(),
-                dp(5).toFloat(),
-                fillPaint
-            )
-
-            fillPaint.color = Color.argb(80, 255, 255, 255)
-            rect.set(left + width * 0.34f, top + dp(5), left + width * 0.66f, top + dp(10))
-            canvas.drawRoundRect(
-                rect,
-                dp(4).toFloat(),
-                dp(4).toFloat(),
-                fillPaint
-            )
-
-            fillPaint.color = Color.argb(95, 255, 255, 255)
-            canvas.drawCircle(left + width * 0.20f, top + height - dp(7), dp(4).toFloat(), fillPaint)
-            canvas.drawCircle(left + width * 0.80f, top + height - dp(7), dp(4).toFloat(), fillPaint)
-
-            strokePaint.color = Color.argb(48, 255, 255, 255)
-            strokePaint.strokeWidth = dp(1).toFloat()
-            canvas.drawLine(left + dp(10), top + height * 0.66f, left + width - dp(10), top + height * 0.66f, strokePaint)
-        }
-
-        private fun drawBusStop(canvas: Canvas, cx: Float, top: Float) {
-            strokePaint.color = Color.argb(76, 255, 255, 255)
-            strokePaint.strokeWidth = dp(2).toFloat()
-            canvas.drawLine(cx, top + dp(26), cx, top + dp(68), strokePaint)
-
-            fillPaint.color = Color.argb(30, 255, 255, 255)
-            canvas.drawCircle(cx, top + dp(17), dp(14).toFloat(), fillPaint)
-
-            strokePaint.color = Color.argb(105, 255, 255, 255)
-            strokePaint.strokeWidth = dp(2).toFloat()
-            rect.set(cx - dp(7), top + dp(12), cx + dp(7), top + dp(21))
-            canvas.drawRoundRect(
-                rect,
-                dp(2).toFloat(),
-                dp(2).toFloat(),
-                strokePaint
-            )
-        }
-
-        private fun dp(value: Int): Int {
-            return (value * density).toInt()
-        }
-    }
-
-    private class CityTransitIllustrationView(context: Context) : View(context) {
-        private val density = resources.displayMetrics.density
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-        }
-        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        private val windowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-        }
-        private val path = Path()
-        private val rect = RectF()
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-
-            val w = width.toFloat()
-            val h = height.toFloat()
-            val baseline = h * 0.78f
-
-            fillPaint.color = "#F1ECFF".toColorInt()
-            path.reset()
-            path.moveTo(0f, baseline)
-            path.cubicTo(w * 0.16f, h * 0.42f, w * 0.31f, h * 0.72f, w * 0.48f, h * 0.48f)
-            path.cubicTo(w * 0.65f, h * 0.26f, w * 0.76f, h * 0.70f, w, h * 0.48f)
-            path.lineTo(w, h)
-            path.lineTo(0f, h)
-            path.close()
-            canvas.drawPath(path, fillPaint)
-
-            drawCloud(canvas, w * 0.70f, h * 0.20f, 1.0f)
-            drawCloud(canvas, w * 0.38f, h * 0.30f, 0.72f)
-
-            fillPaint.color = "#D9CEF6".toColorInt()
-            drawBuilding(canvas, w * 0.72f, baseline - dp(60), dp(34), dp(60), topTower = true)
-            drawBuilding(canvas, w * 0.84f, baseline - dp(44), dp(58), dp(44), topTower = false)
-            drawBuilding(canvas, w * 0.08f, baseline - dp(50), dp(26), dp(50), topTower = true)
-
-            strokePaint.color = "#B9A8E8".toColorInt()
-            strokePaint.strokeWidth = dp(3).toFloat()
-            val bridgeTop = baseline - dp(36)
-            val bridgeBottom = baseline - dp(4)
-            canvas.drawLine(w * 0.05f, bridgeBottom, w * 0.48f, bridgeBottom, strokePaint)
-            rect.set(w * 0.06f, bridgeTop, w * 0.25f, bridgeBottom + dp(24))
-            canvas.drawArc(rect, 190f, 150f, false, strokePaint)
-            rect.set(w * 0.22f, bridgeTop - dp(8), w * 0.43f, bridgeBottom + dp(22))
-            canvas.drawArc(rect, 200f, 140f, false, strokePaint)
-            repeat(6) { index ->
-                val x = w * 0.10f + index * w * 0.06f
-                canvas.drawLine(x, bridgeTop + dp(12), x, bridgeBottom, strokePaint)
-            }
-
-            fillPaint.color = "#8064D7".toColorInt()
-            val busLeft = w * 0.52f
-            val busTop = baseline - dp(36)
-            rect.set(busLeft, busTop, busLeft + dp(96), busTop + dp(34))
-            canvas.drawRoundRect(rect, dp(8).toFloat(), dp(8).toFloat(), fillPaint)
-
-            fillPaint.color = "#EFE9FF".toColorInt()
-            repeat(4) { index ->
-                val left = busLeft + dp(10) + index * dp(19)
-                rect.set(left, busTop + dp(7), left + dp(14), busTop + dp(18))
-                canvas.drawRoundRect(
-                    rect,
-                    dp(2).toFloat(),
-                    dp(2).toFloat(),
-                    fillPaint
-                )
-            }
-
-            fillPaint.color = "#4F378B".toColorInt()
-            canvas.drawCircle(busLeft + dp(20), busTop + dp(34), dp(5).toFloat(), fillPaint)
-            canvas.drawCircle(busLeft + dp(76), busTop + dp(34), dp(5).toFloat(), fillPaint)
-
-            strokePaint.color = "#D3C7F2".toColorInt()
-            strokePaint.strokeWidth = dp(2).toFloat()
-            canvas.drawLine(0f, baseline + dp(3), w, baseline + dp(3), strokePaint)
-        }
-
-        private fun drawCloud(canvas: Canvas, cx: Float, cy: Float, scale: Float) {
-            fillPaint.color = "#E3D9FA".toColorInt()
-            canvas.drawCircle(cx - dp((26 * scale).toInt()), cy + dp((8 * scale).toInt()), dp((14 * scale).toInt()).toFloat(), fillPaint)
-            canvas.drawCircle(cx, cy, dp((20 * scale).toInt()).toFloat(), fillPaint)
-            canvas.drawCircle(cx + dp((24 * scale).toInt()), cy + dp((8 * scale).toInt()), dp((15 * scale).toInt()).toFloat(), fillPaint)
-            canvas.drawRect(
-                cx - dp((38 * scale).toInt()),
-                cy + dp((8 * scale).toInt()),
-                cx + dp((42 * scale).toInt()),
-                cy + dp((20 * scale).toInt()),
-                fillPaint
-            )
-        }
-
-        private fun drawBuilding(
-            canvas: Canvas,
-            left: Float,
-            top: Float,
-            width: Int,
-            height: Int,
-            topTower: Boolean
-        ) {
-            rect.set(left, top, left + width, top + height)
-            canvas.drawRoundRect(
-                rect,
-                dp(4).toFloat(),
-                dp(4).toFloat(),
-                fillPaint
-            )
-            if (topTower) {
-                path.reset()
-                path.moveTo(left + width / 2f, top - dp(18))
-                path.lineTo(left + dp(5), top + dp(2))
-                path.lineTo(left + width - dp(5), top + dp(2))
-                path.close()
-                canvas.drawPath(path, fillPaint)
-            }
-
-            windowPaint.color = "#F7F3FF".toColorInt()
-            val columns = (width / dp(16)).coerceAtLeast(1)
-            repeat(columns) { column ->
-                repeat(2) { row ->
-                    val x = left + dp(8) + column * dp(16)
-                    val y = top + dp(12) + row * dp(18)
-                    rect.set(x, y, x + dp(6), y + dp(8))
-                    canvas.drawRoundRect(
-                        rect,
-                        dp(2).toFloat(),
-                        dp(2).toFloat(),
-                        windowPaint
-                    )
-                }
-            }
-        }
-
-        private fun dp(value: Int): Int {
-            return (value * density).toInt()
-        }
+    private companion object {
+        val timeFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+        val shortDateFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("dd.MM.", Locale.ROOT)
+        val dateFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("dd.MM.yyyy.", Locale.ROOT)
     }
 }
