@@ -2,10 +2,7 @@ package com.vyalov.slobodnavoznja
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -19,55 +16,22 @@ import java.time.LocalTime
 @RunWith(AndroidJUnit4::class)
 class ScheduleSourcesInstrumentedTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
-    private val testAssets = InstrumentationRegistry.getInstrumentation().context.assets
-
-    @Test
-    fun bundledSchedulesWorkOfflineInBothDirections() {
-        val rail = testAssets.open("pdf-rail-schedule.json").bufferedReader().use {
-            ScheduleJson.rail.decode(it.readText())
-        }
-        val bus = context.assets.open("bus-schedule.json").bufferedReader().use {
-            ScheduleJson.bus.decode(it.readText())
-        }
-        assertTrue(rail.schedule.editions.all { it.sha256.isNotBlank() })
-        val friday = LocalDate.parse("2026-11-27")
-        val start = friday.atTransitTime(LocalTime.of(6, 0))
-        val end = friday.atTransitTime(LocalTime.of(23, 59))
-        val trains = TrainScheduleService(rail.schedule)
-        val buses = BusScheduleService(bus.schedule)
-        val outbound = trains.trains(TravelDirection.FromBelgrade, start, false, emptyMap())
-        val inbound = trains.trains(TravelDirection.ToBelgrade, start, false, emptyMap())
-        assertTrue(outbound.any { train ->
-            train.stationTimes.any { (station, arrival) ->
-                ConnectionCalculator.fromTrain(station, arrival, 0, start, buses.departures(start, end, false))
-                    .primary.isNotEmpty()
-            }
-        })
-        assertTrue(inbound.any { train ->
-            train.stationTimes.any { (station, departure) ->
-                ConnectionCalculator.toTrain(station, departure, buses.departures(start, end, true))
-                    .primary.isNotEmpty()
-            }
-        })
-    }
+    private val petrovaradin = Station.Petrovaradin
+    private val tps = Station.Tps
 
     @Test
     fun saturdayTransferFromBelgradeUsesPetrovaradinTerminus() {
-        val rail = testAssets.open("pdf-rail-schedule.json").bufferedReader().use {
-            ScheduleJson.rail.decode(it.readText())
-        }
-        val bus = context.assets.open("bus-schedule.json").bufferedReader().use {
-            ScheduleJson.bus.decode(it.readText())
-        }
         val saturday = LocalDate.parse("2026-12-05")
-        val start = saturday.atTransitTime(LocalTime.MIDNIGHT)
+        val start = saturday.atStartOfDay(BELGRADE_ZONE).toInstant()
         val end = saturday.atTransitTime(LocalTime.MAX)
-        val train = TrainScheduleService(rail.schedule).trainsOnDay(TravelDirection.FromBelgrade, saturday)
-            .single { it.trip.number == "32412" }
-        val departures = BusScheduleService(bus.schedule).departures(start, end, towardsStation = false)
-        val connections = ConnectionCalculator.forTrain(train, departures, start, start)
-            .getValue(Station.Petrovaradin)
+        val direction = TravelDirection.FromBelgrade
+        val train = trains(saturday, direction,
+            petrovaradin to leg(saturday, "32412", "17:24", "18:23"),
+            tps to leg(saturday, "32412", "17:24", "18:31")).single()
+        val departures = BusScheduleService(bundledBus().schedule).departures(start, end, towardsStation = false)
+        val connections = ConnectionCalculator.forTrain(train, departures, start, start).getValue(petrovaradin)
         val lineThree = connections.primary.single { it.bus.trip.line == BusLine.Three }
+        assertEquals("Petrovaradin-Okretnica", lineThree.bus.trip.stopName)
         assertEquals(saturday.atTransitTime(LocalTime.of(18, 38)), lineThree.bus.departure)
         assertEquals(15L, lineThree.minutes)
     }
@@ -87,30 +51,29 @@ class ScheduleSourcesInstrumentedTest {
               }]
             }
         """.trimIndent()
-        val codec = ScheduleJson.bus
-        val migrated = codec.decode(legacy)
+        val migrated = BusScheduleJson.decode(legacy)
         val trips = migrated.schedule.editions.single().trips
         assertEquals(listOf(seconds(18, 38), seconds(18, 39)), trips.map { it.departureSeconds })
         assertTrue(trips.all { it.stopName == "Petrovaradin-Okretnica" && it.stationStopName == "Railway stop" })
-        assertEquals(migrated, codec.decode(codec.encode(migrated)))
+        assertEquals(migrated, BusScheduleJson.decode(BusScheduleJson.encode(migrated)))
     }
 
     @Test
     fun bundledBusesRemainVisibleForAfternoonAndMorningTrains() {
-        val rail = testAssets.open("pdf-rail-schedule.json").bufferedReader().use {
-            ScheduleJson.rail.decode(it.readText())
-        }
-        val bus = context.assets.open("bus-schedule.json").bufferedReader().use {
-            ScheduleJson.bus.decode(it.readText())
-        }
         val friday = LocalDate.parse("2026-12-04")
-        val start = friday.minusDays(1).atTransitTime(LocalTime.MIDNIGHT)
+        val start = friday.minusDays(1).atStartOfDay(BELGRADE_ZONE).toInstant()
         val end = friday.atTransitTime(LocalTime.MAX)
-        val trains = TrainScheduleService(rail.schedule).trainsOnDay(TravelDirection.ToBelgrade, friday)
-        val buses = BusScheduleService(bus.schedule).departures(start, end, towardsStation = true)
+        val trains = trains(friday, TravelDirection.ToBelgrade,
+            tps to leg(friday, "32401", "04:10", "05:19"),
+            petrovaradin to leg(friday, "32401", "04:20", "05:19"),
+            tps to leg(friday, "12741", "05:10", "06:10"),
+            petrovaradin to leg(friday, "12741", "05:20", "06:10"),
+            tps to leg(friday, "12551", "16:38", "17:25"),
+            petrovaradin to leg(friday, "12551", "16:47", "17:25"))
+        val buses = BusScheduleService(bundledBus().schedule).departures(start, end, towardsStation = true)
 
         fun connections(number: String, time: String): Map<Station, StationConnections> =
-            ConnectionCalculator.forTrain(trains.single { it.trip.number == number }, buses, start,
+            ConnectionCalculator.forTrain(trains.single { it.number == number }, buses, start,
                 friday.atTransitTime(LocalTime.parse(time)))
 
         fun departure(connection: BusConnection): LocalTime = connection.bus.departure.atZone(BELGRADE_ZONE).toLocalTime()
@@ -144,56 +107,39 @@ class ScheduleSourcesInstrumentedTest {
     }
 
     @Test
-    fun importsSourceDownloadsAndWritesVerifiedSnapshots() {
+    fun importsGtfsDownloadAndWritesVerifiedBusSnapshot() {
         val dir = context.cacheDir
-        val pdf = File(dir, "srbijavoz-fixture.pdf")
         val zip = File(dir, "jgsp-fixture.zip")
-        assumeTrue("Source files can be supplied via adb run-as into cache/", pdf.isFile && zip.isFile)
-        PDFBoxResourceLoader.init(InstrumentationRegistry.getInstrumentation().context)
-        val railHeaders = HttpValidators("\"089592ffd61dd1:0\"", "Thu, 22 Oct 2026 08:13:14 GMT")
+        assumeTrue("Supply the historical GTFS ZIP via adb run-as into cache/", zip.isFile)
         val busHeaders = HttpValidators("\"2a675f3bb5f4d4d059ba71a3b78e197b\"", "Thu, 26 Nov 2026 23:20:50 GMT")
         val importedAt = Instant.parse("2026-11-27T13:46:34Z")
-        val railHash = pdf.hash()
         val busHash = zip.hash()
-        assertEquals("9010f892d5eb7f31badfa4798df303a8268671a70ebeac226cc2cef8a000829b", railHash)
         assertEquals("a445c5c0b316866b314edbea8cfdf5c22c975bae4364b4cb7fab40b9e742790b", busHash)
-        val rail = RailPdfImporter.read(pdf, railHash, railHeaders.modifiedAt)
         val bus = GtfsImporter.read(zip)
-
-        fun train(number: String) = rail.trips.single { it.number == number }
-        assertEquals(DateRange(LocalDate.parse("2026-10-19"), LocalDate.parse("2026-12-12")), rail.validity)
-        assertEquals(seconds(5, 54), train("12540").belgrade.departure)
-        assertEquals(seconds(6, 41), train("12540").stations.getValue(Station.Tps).arrival)
-        assertEquals(seconds(6, 42), train("12540").stations.getValue(Station.Tps).departure)
-        assertEquals(seconds(6, 37), train("12541").stations.getValue(Station.Tps).arrival)
-        assertEquals(seconds(6, 38), train("12541").stations.getValue(Station.Tps).departure)
-        assertFalse(Station.Petrovaradin in train("12640").stations)
-        assertEquals(seconds(24, 31), train("32420").stations.getValue(Station.Tps).arrival)
-        assertEquals(seconds(24, 45), train("32421").belgrade.arrival)
-        assertTrue(train("12640").rule.runsOn(LocalDate.parse("2026-11-27")))
-        assertFalse(train("12640").rule.runsOn(LocalDate.parse("2026-11-28")))
-        assertFalse(train("12640").rule.runsOn(LocalDate.parse("2026-11-29")))
-        assertEquals(mapOf(TravelDirection.FromBelgrade to 39, TravelDirection.ToBelgrade to 39),
-            rail.trips.groupingBy { it.direction }.eachCount())
         assertEquals(DateRange(LocalDate.parse("2026-11-26"), LocalDate.parse("2026-12-10")), bus.validity)
         assertEquals(865, bus.trips.size)
         assertTrue(bus.trips.any { it.line == BusLine.Alibegovac && !it.towardsStation })
         assertTrue(bus.trips.any { it.line == BusLine.Alibegovac && it.towardsStation })
 
-        val railSnapshot = ScheduleSnapshot(RailSchedule(listOf(rail)), railHash, railHeaders, importedAt)
-        val busSnapshot = ScheduleSnapshot(BusTimetable(listOf(bus)), busHash, busHeaders, importedAt)
-        val railText = ScheduleJson.rail.encode(railSnapshot)
-        val busText = ScheduleJson.bus.encode(busSnapshot)
-        assertEquals(railSnapshot, ScheduleJson.rail.decode(railText))
-        assertEquals(busSnapshot, ScheduleJson.bus.decode(busText))
-        val bundledBus = context.assets.open("bus-schedule.json").bufferedReader().use {
-            ScheduleJson.bus.decode(it.readText())
-        }
-        assertEquals(busSnapshot, bundledBus)
-        assertNotNull(rail.revisionAt)
-        File(dir, "rail-schedule.json").writeText(railText)
+        val snapshot = BusScheduleSnapshot(BusTimetable(listOf(bus)), busHash, busHeaders, importedAt)
+        val busText = BusScheduleJson.encode(snapshot)
+        assertEquals(snapshot, BusScheduleJson.decode(busText))
+        assertEquals(snapshot, bundledBus())
         File(dir, "bus-schedule.json").writeText(busText)
     }
+
+    private fun bundledBus() = context.assets.open("bus-schedule.json")
+        .bufferedReader().use { BusScheduleJson.decode(it.readText()) }
+
+    private fun trains(date: LocalDate, direction: TravelDirection, vararg legs: Pair<Station, TrainLeg>): List<ScheduledTrain> {
+        val entries = legs.groupBy({ RailDay(date, direction, it.first) }, { it.second })
+            .mapValues { OnlineScheduleEntry(it.value, Instant.MAX, true, fullDay = true) }
+        return SrbijaVozSchedule.trainsForFeed(entries, date, direction,
+            date.atStartOfDay(BELGRADE_ZONE).toInstant())
+    }
+
+    private fun leg(date: LocalDate, number: String, departure: String, arrival: String) =
+        TrainLeg(number, "Re", date.atTransitTime(LocalTime.parse(departure)), date.atTransitTime(LocalTime.parse(arrival)))
 
     private fun seconds(hour: Int, minute: Int) = hour * 3600 + minute * 60
 

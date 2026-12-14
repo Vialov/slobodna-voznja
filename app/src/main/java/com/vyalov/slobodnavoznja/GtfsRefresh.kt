@@ -5,18 +5,15 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.time.Instant
-import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
 
-internal data class HttpValidators(val etag: String? = null, val lastModified: String? = null) {
-    val modifiedAt: Instant?
-        get() = lastModified?.let {
-            runCatching { ZonedDateTime.parse(it, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant() }.getOrNull()
-        }
-}
+internal const val BUS_URL =
+    "https://gitlab.com/api/v4/projects/vekejsn%2Fgtfs-generators/packages/generic/" +
+        "novi_sad-gtfs/latest/novi_sad_gtfs.zip"
 
-internal data class ScheduleSnapshot<T>(
-    val schedule: T,
+internal data class HttpValidators(val etag: String? = null, val lastModified: String? = null)
+
+internal data class BusScheduleSnapshot(
+    val schedule: BusTimetable,
     val sha256: String,
     val validators: HttpValidators,
     val updatedAt: Instant
@@ -36,47 +33,25 @@ internal fun interface ScheduleDownloader {
     fun get(url: String, validators: HttpValidators): SourceResponse
 }
 
-internal class ScheduleRefresh<T>(
-    private val url: String,
-    private val downloader: ScheduleDownloader,
-    private val importDownload: (SourceResponse.Download, T?, Instant) -> T,
-    private val supportsCacheBust: Boolean = false
-) {
-    fun fetch(
-        existing: ScheduleSnapshot<T>?,
-        now: Instant,
-        retryWithoutCache: Boolean
-    ): ScheduleSnapshot<T> {
-        val headers = existing?.validators ?: HttpValidators()
-        val primary = runCatching { read(url, headers, existing, now) }
-        val primarySha = primary.getOrNull()?.sha256
-        if (!supportsCacheBust || !retryWithoutCache || (primarySha != null && primarySha != existing?.sha256)) {
-            return primary.getOrThrow()
-        }
-
-        val retry = runCatching { read("$url?time=${now.epochSecond}", HttpValidators(), existing, now) }
-        val candidate = retry.getOrElse { return primary.getOrThrow() }
-        return if (candidate.sha256 == existing?.sha256) primary.getOrDefault(candidate) else candidate
-    }
-
-    private fun read(
-        request: String,
-        validators: HttpValidators,
-        existing: ScheduleSnapshot<T>?,
-        now: Instant
-    ): ScheduleSnapshot<T> = when (val response = downloader.get(request, validators)) {
-        SourceResponse.Unchanged -> existing ?: error("Izvor nije poslao red vožnje")
-        is SourceResponse.Download -> try {
-            if (existing != null && existing.sha256 == response.sha256) {
-                existing.copy(validators = response.validators)
-            } else {
-                val schedule = importDownload(response, existing?.schedule, now)
-                ScheduleSnapshot(schedule, response.sha256, response.validators, now)
+internal class GtfsRefresh(private val downloader: ScheduleDownloader) {
+    fun fetch(existing: BusScheduleSnapshot?, now: Instant): BusScheduleSnapshot =
+        when (val response = downloader.get(BUS_URL, existing?.validators ?: HttpValidators())) {
+            SourceResponse.Unchanged -> existing ?: error("Izvor nije poslao red vožnje")
+            is SourceResponse.Download -> try {
+                if (existing != null && existing.sha256 == response.sha256) {
+                    existing.copy(validators = response.validators)
+                } else {
+                    val today = now.transitDate()
+                    val parsed = GtfsImporter.read(response.path)
+                    require(parsed.validity.end >= today) { "GTFS red vožnje je istekao" }
+                    val timetable = (existing?.schedule ?: BusTimetable(emptyList())).accepting(parsed)
+                        .retainingFrom(today.minusDays(5))
+                    BusScheduleSnapshot(timetable, response.sha256, response.validators, now)
+                }
+            } finally {
+                response.path.delete()
             }
-        } finally {
-            response.path.delete()
         }
-    }
 }
 
 internal class HttpScheduleDownloader(

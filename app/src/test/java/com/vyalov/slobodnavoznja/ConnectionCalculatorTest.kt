@@ -145,32 +145,34 @@ class ConnectionCalculatorTest {
 
     @Test
     fun aRailTripMayOnlyStopAtTps() {
-        val trip = TrainTrip(TravelDirection.FromBelgrade, "12640", "IR", StopClock(18 * 3600, 18 * 3600),
-            mapOf(Station.Tps to StopClock(18 * 3600 + 50 * 60, null)))
-        val edition = RailEdition(DateRange(date, date), null, "rail", listOf(trip))
-        val train = TrainScheduleService(RailSchedule(listOf(edition)))
-            .trains(TravelDirection.FromBelgrade, reference, false, emptyMap()).single()
+        val leg = TrainLeg("12640", "IR", at("18:00"), at("18:50"))
+        val key = RailDay(date, TravelDirection.FromBelgrade, Station.Tps)
+        val train = SrbijaVozSchedule.trainsForFeed(mapOf(key to entry(listOf(leg))), date, key.direction, reference)
+            .single()
 
         assertEquals(setOf(Station.Tps), train.stationTimes.keys)
+        assertEquals("FromBelgrade/$date/12640/${at("18:00")}", train.key)
     }
 
     @Test
     fun findsOnlyStillInTransitTrainsInThePreviousHour() {
-        fun trip(num: String, hour: Int, minute: Int, arrives: Int) = TrainTrip(
-            TravelDirection.FromBelgrade, num, "Re", StopClock(null, hour * 3600 + minute * 60),
-            mapOf(Station.Petrovaradin to StopClock(arrives * 60, null))
-        )
-        val edition = RailEdition(DateRange(date, date), null, "rail", listOf(
-            trip("old", 16, 59, 18 * 60 + 3),
-            trip("finished", 17, 15, 17 * 60 + 53),
-            trip("third", 17, 25, 18 * 60 + 5),
-            trip("second", 17, 40, 18 * 60 + 12),
-            trip("first", 17, 50, 18 * 60 + 20),
-            trip("next", 18, 10, 18 * 60 + 55)
-        ))
-        val trains = TrainScheduleService(RailSchedule(listOf(edition)))
-            .trains(TravelDirection.FromBelgrade, reference, true, emptyMap())
-        assertEquals(listOf("second", "first", "next"), trains.map { it.trip.number })
+        fun leg(number: String, departure: String, arrival: String) =
+            TrainLeg(number, "Re", at(departure), at(arrival))
+
+        val key = RailDay(date, TravelDirection.FromBelgrade, Station.Petrovaradin)
+        val old = leg("old", "16:59", "18:03")
+        val finished = leg("finished", "17:15", "17:53")
+        val next = leg("next", "18:10", "18:55")
+        val recent = listOf(leg("third", "17:25", "18:05"), leg("second", "17:40", "18:12"),
+            leg("first", "17:50", "18:20"))
+
+        fun selected(legs: List<TrainLeg>): String {
+            val trains = SrbijaVozSchedule.trainsForFeed(mapOf(key to entry(legs)), date, key.direction, reference)
+            return trains[trains.feedPositionAt(reference, includeInProgress = true)].number
+        }
+
+        assertEquals("next", selected(listOf(old, finished, next)))
+        assertEquals("second", selected(listOf(old, finished, next) + recent))
     }
 
     @Test
@@ -182,6 +184,8 @@ class ConnectionCalculatorTest {
         assertEquals(5L, result.primary.single().minutes)
         assertTrue(result.primary.single().available)
     }
+
+    private fun entry(legs: List<TrainLeg>) = OnlineScheduleEntry(legs, Instant.MAX, true, fullDay = true)
 
     private fun at(time: String, on: LocalDate = date): Instant = on.atTransitTime(LocalTime.parse(time))
 

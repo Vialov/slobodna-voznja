@@ -62,10 +62,7 @@ class MainActivity : AppCompatActivity() {
     private val rememberedBuses = mutableMapOf<String, MutableSet<String>>()
     private var renderedMinute: Instant? = null
 
-    private val observer: (SchedulesState) -> Unit = {
-        data = it
-        render()
-    }
+    private val observer: (SchedulesState) -> Unit = { showSchedules(it, Instant.now()) }
     private val ticker = object : Runnable {
         override fun run() {
             val now = Instant.now().truncatedTo(ChronoUnit.MINUTES)
@@ -260,6 +257,20 @@ class MainActivity : AppCompatActivity() {
         return retainedPosition
     }
 
+    internal fun showSchedules(updated: SchedulesState, now: Instant) {
+        val previous = data
+        data = updated
+        val schedulesChanged = previous.rail !== updated.rail || previous.busTimetable !== updated.busTimetable ||
+            previous.nsmart !== updated.nsmart
+        val emptyMessageChanged = feedAdapter.isEmpty && previous.loadingRail != updated.loadingRail
+        if (schedulesChanged || emptyMessageChanged || requestedSelection == null ||
+            renderedMinute != now.truncatedTo(ChronoUnit.MINUTES)) {
+            render(now)
+        } else if (previous.checking != updated.checking) {
+            updateRefreshButton()
+        }
+    }
+
     private fun render(now: Instant = Instant.now()) {
         renderedMinute = now.truncatedTo(ChronoUnit.MINUTES)
         val today = now.transitDate()
@@ -296,13 +307,9 @@ class MainActivity : AppCompatActivity() {
         val trains = SrbijaVozSchedule.trainsForFeed(data.rail, referenceDate, direction, now)
         val displayTime = if (timeChoice == TimeChoice.Morning) trains.firstOrNull()?.feedTime ?: reference else reference
         dateLabel.text = getString(R.string.date_at_time, dateFormat.format(referenceDate), time(displayTime))
-        val checking = data.checking
-        refreshButton.isEnabled = !checking
-        refreshButton.text = getString(if (checking) R.string.checking_schedules else R.string.refresh_schedules)
-        styleButton(refreshButton, getColor(R.color.md_primary_container), getColor(R.color.md_primary_variant), 16)
-        refreshButton.alpha = if (checking) 0.7f else 1f
+        updateRefreshButton()
 
-        val bus = BusScheduleService(data.gtfs.snapshot?.schedule ?: BusTimetable(emptyList()), data.nsmart,
+        val bus = BusScheduleService(data.busTimetable ?: BusTimetable(emptyList()), data.nsmart,
             JgspSundaySchedule::bundled)
         if (trains.isEmpty()) {
             retainedPosition = position
@@ -333,6 +340,14 @@ class MainActivity : AppCompatActivity() {
         feedLayout.scrollToPositionWithOffset(index, offset)
     }
 
+    private fun updateRefreshButton() {
+        val checking = data.checking
+        refreshButton.isEnabled = !checking
+        refreshButton.text = getString(if (checking) R.string.checking_schedules else R.string.refresh_schedules)
+        styleButton(refreshButton, getColor(R.color.md_primary_container), getColor(R.color.md_primary_variant), 16)
+        refreshButton.alpha = if (checking) 0.7f else 1f
+    }
+
     private fun trainCard(
         train: ScheduledTrain,
         reference: Instant,
@@ -341,7 +356,7 @@ class MainActivity : AppCompatActivity() {
         buses: List<ScheduledBus>,
         busSchedule: BusScheduleService
     ): View {
-        val outbound = train.trip.direction == TravelDirection.FromBelgrade
+        val outbound = train.direction == TravelDirection.FromBelgrade
         val manualDelay = delays[train.key] ?: 0
         val passed = train.hasPassed(now, manualDelay)
         val inTransit = outbound && train.belgradeTime < now && !passed
@@ -353,7 +368,7 @@ class MainActivity : AppCompatActivity() {
                 getColor(if (inTransit) R.color.md_primary else R.color.md_outline))
             setPadding(dp(10), dp(5), dp(10), dp(10))
         }
-        val name = "${train.trip.category} ${train.trip.number}"
+        val name = "${train.category} ${train.number}"
         val belgrade = getString(if (outbound) R.string.departure_from_belgrade else R.string.arrival_in_belgrade,
             datedTime(train.belgradeTime, reference))
         val transit = when {
@@ -384,7 +399,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(3), dp(4), dp(3), dp(3))
             background = RippleDrawable(ColorStateList.valueOf(0x246750A4),
                 rounded(getColor(R.color.md_surface), 10), null)
-            contentDescription = listOfNotNull(name, train.trip.direction.label, belgrade, transit).joinToString(". ")
+            contentDescription = listOfNotNull(name, train.direction.label, belgrade, transit).joinToString(". ")
             titleRow.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             addView(titleRow, fullWidth())
             addView(trainRoute(train, reference).apply {
@@ -449,7 +464,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun trainRoute(train: ScheduledTrain, reference: Instant): View {
-        val outbound = train.trip.direction == TravelDirection.FromBelgrade
+        val outbound = train.direction == TravelDirection.FromBelgrade
         val clock = trainTime(train.belgradeTime, reference, departure = outbound)
         val noviSad = text(getString(R.string.novi_sad), 16f, secondary = true)
         val arrow = routeArrow()
@@ -523,7 +538,7 @@ class MainActivity : AppCompatActivity() {
     ): View = column().apply {
         background = rounded(getColor(R.color.md_surface_variant), 13)
         setPadding(dp(11), dp(9), dp(11), dp(9))
-        val outbound = train.trip.direction == TravelDirection.FromBelgrade
+        val outbound = train.direction == TravelDirection.FromBelgrade
         val instant = train.stationTimes.getValue(station)
         val adjusted = instant.plus(delay.toLong(), ChronoUnit.MINUTES)
         val timeDescription = when {
@@ -553,7 +568,7 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply { topMargin = dp(7) })
         }
         if (connections.isEmpty()) {
-            val towardsStation = train.trip.direction == TravelDirection.ToBelgrade
+            val towardsStation = train.direction == TravelDirection.ToBelgrade
             val message = if (!busSchedule.hasSchedule(instant.transitDate(), towardsStation)) R.string.no_bus_schedule
                 else R.string.no_connections
             addView(text(getString(message), 12f, secondary = true), fullWidth(5))
@@ -830,6 +845,8 @@ class MainActivity : AppCompatActivity() {
         private var trains = emptyList<ScheduledTrain>()
         private var emptyMessage = R.string.loading_trains
         private lateinit var createCard: (ScheduledTrain) -> View
+
+        val isEmpty: Boolean get() = trains.isEmpty()
 
         fun showTrains(items: List<ScheduledTrain>, createCard: (ScheduledTrain) -> View) {
             trains = items

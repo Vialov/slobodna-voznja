@@ -53,98 +53,6 @@ internal data class DateRange(val start: LocalDate, val end: LocalDate) {
     operator fun contains(date: LocalDate): Boolean = date >= start && date <= end
 }
 
-internal data class TrainRule(
-    val excludedDays: Set<DayOfWeek> = emptySet(),
-    val excludesStateHolidays: Boolean = false,
-    val excludesBeforeStateHolidays: Boolean = false,
-    val startsOn: LocalDate? = null,
-    val endsOn: LocalDate? = null,
-    val excludesReligiousHolidays: Boolean = false,
-    val onlyDays: Set<DayOfWeek> = emptySet(),
-    val excludedDates: Set<LocalDate> = emptySet(),
-    val onlyDates: Set<LocalDate> = emptySet()
-) {
-    fun runsOn(date: LocalDate): Boolean =
-        (startsOn == null || date >= startsOn) &&
-            (endsOn == null || date <= endsOn) &&
-            (onlyDays.isEmpty() || date.dayOfWeek in onlyDays) &&
-            date.dayOfWeek !in excludedDays &&
-            date !in excludedDates &&
-            (onlyDates.isEmpty() || date in onlyDates) &&
-            !(excludesStateHolidays && SerbianHolidays.isStateHoliday(date)) &&
-            !(excludesBeforeStateHolidays && SerbianHolidays.isStateHoliday(date.plusDays(1))) &&
-            !(excludesReligiousHolidays && SerbianHolidays.isReligiousHoliday(date))
-}
-
-internal object SerbianHolidays {
-    fun isStateHoliday(date: LocalDate): Boolean =
-        date in stateHolidays(date.year) || date in stateHolidays(date.year - 1)
-
-    private fun stateHolidays(year: Int): Set<LocalDate> {
-        val holidays = listOf(1 to 1, 1 to 2, 2 to 15, 2 to 16, 5 to 1, 5 to 2, 11 to 11)
-            .map { (month, day) -> LocalDate.of(year, month, day) }
-        val observed = holidays.filter { it.dayOfWeek == DayOfWeek.SUNDAY }.map { sunday ->
-            generateSequence(sunday.plusDays(1)) { it.plusDays(1) }
-                .first { it.dayOfWeek.value <= 5 && it !in holidays && !isReligiousHoliday(it) }
-        }
-        return (holidays + observed).toSet()
-    }
-
-    fun isReligiousHoliday(date: LocalDate): Boolean {
-        if (date.monthValue == 1 && date.dayOfMonth == 7) return true
-        // Julian computus, followed by the Julian-to-Gregorian calendar offset.
-        val year = date.year
-        val epact = (19 * (year % 19) + 15) % 30
-        val weekday = (2 * (year % 4) + 4 * (year % 7) - epact + 34) % 7
-        val month = (epact + weekday + 114) / 31
-        val day = (epact + weekday + 114) % 31 + 1
-        val easter = LocalDate.of(year, month, day).plusDays((year / 100 - year / 400 - 2).toLong())
-        return date >= easter.minusDays(2) && date <= easter.plusDays(1)
-    }
-}
-
-internal data class StopClock(val arrival: Int?, val departure: Int?)
-
-internal data class TrainTrip(
-    val direction: TravelDirection,
-    val number: String,
-    val category: String,
-    val belgrade: StopClock,
-    val stations: Map<Station, StopClock>,
-    val rule: TrainRule = TrainRule()
-)
-
-internal data class RailEdition(
-    val validity: DateRange,
-    val revisionAt: Instant?,
-    val sha256: String,
-    val trips: List<TrainTrip>
-)
-
-internal data class RailSchedule(val editions: List<RailEdition>) {
-    val newest: RailEdition? get() = editions.maxByOrNull { it.validity.start }
-
-    fun activeOn(date: LocalDate): RailEdition? = editions
-        .filter { it.validity.start <= date }
-        .maxByOrNull { it.validity.start }
-        ?.takeIf { date in it.validity }
-
-    fun accepting(edition: RailEdition): RailSchedule {
-        val last = newest
-        if (last != null) {
-            require(edition.validity.start >= last.validity.start) { "Starije izdanje reda vožnje" }
-            if (edition.validity.start == last.validity.start) {
-                require(last.revisionAt != null && edition.revisionAt?.isAfter(last.revisionAt) == true) {
-                    "Novije izdanje reda vožnje nije potvrđeno"
-                }
-            }
-        }
-        return RailSchedule(editions.filter { it.validity.start != edition.validity.start } + edition)
-    }
-
-    fun retainingFrom(date: LocalDate): RailSchedule = RailSchedule(editions.since(date) { it.validity.start })
-}
-
 internal data class BusService(
     val validity: DateRange?,
     val days: Set<DayOfWeek>,
@@ -192,19 +100,21 @@ private fun <T : Any> List<T>.since(date: LocalDate, start: (T) -> LocalDate): L
     listOfNotNull(filter { start(it) <= date }.maxByOrNull(start)) + filter { start(it) > date }
 
 internal data class ScheduledTrain(
-    val trip: TrainTrip,
+    val direction: TravelDirection,
+    val number: String,
+    val category: String,
     val serviceDate: LocalDate,
     val belgradeTime: Instant,
     val stationTimes: Map<Station, Instant>,
     val fromComparableDay: Boolean = false
 ) {
-    val key: String get() = "${trip.direction.name}/$serviceDate/${trip.number}/$belgradeTime"
-    val feedTime: Instant get() = if (trip.direction == TravelDirection.FromBelgrade) belgradeTime else stationTimes.values.min()
+    val key: String get() = "${direction.name}/$serviceDate/$number/$belgradeTime"
+    val feedTime: Instant get() = if (direction == TravelDirection.FromBelgrade) belgradeTime else stationTimes.values.min()
     val lastStationTime: Instant get() = stationTimes.values.max()
 
     fun journeyMinutesAt(station: Station): Long {
         val stationTime = stationTimes.getValue(station)
-        return when (trip.direction) {
+        return when (direction) {
             TravelDirection.FromBelgrade -> ChronoUnit.MINUTES.between(belgradeTime, stationTime)
             TravelDirection.ToBelgrade -> ChronoUnit.MINUTES.between(stationTime, belgradeTime)
         }
@@ -228,7 +138,7 @@ internal fun List<ScheduledTrain>.feedPositionAt(
     includeInProgress: Boolean = false,
     delays: Map<String, Int> = emptyMap()
 ): Int {
-    if (includeInProgress && firstOrNull()?.trip?.direction == TravelDirection.FromBelgrade) {
+    if (includeInProgress && firstOrNull()?.direction == TravelDirection.FromBelgrade) {
         val recent = indices.filter { index ->
             val train = this[index]
             !train.fromComparableDay && train.belgradeTime < time &&
@@ -238,81 +148,11 @@ internal fun List<ScheduledTrain>.feedPositionAt(
         if (recent.isNotEmpty()) return recent.takeLast(2).first()
     }
     return indexOfFirst { train ->
-        val departure = if (includeInProgress && train.trip.direction == TravelDirection.ToBelgrade) {
+        val departure = if (includeInProgress && train.direction == TravelDirection.ToBelgrade) {
             train.lastStationTime
         } else train.feedTime
         departure >= time
     }.takeIf { it >= 0 } ?: lastIndex
-}
-
-internal class TrainScheduleService(private val schedule: RailSchedule) {
-    fun trainsOnDay(direction: TravelDirection, date: LocalDate): List<ScheduledTrain> {
-        val outbound = direction == TravelDirection.FromBelgrade
-        val latestClock = schedule.editions.asSequence().flatMap { it.trips.asSequence() }
-            .filter { it.direction == direction }
-            .map { trip ->
-                if (outbound) trip.belgrade.departure ?: 0
-                else trip.stations.values.maxOfOrNull { it.departure ?: 0 } ?: 0
-            }.maxOrNull() ?: 0
-        val previousDays = (latestClock / SECONDS_PER_DAY).toLong()
-        return (-previousDays..0L).flatMap { offset -> onDate(date.plusDays(offset), direction) }
-            .mapNotNull { train ->
-                if (outbound) train.takeIf { it.belgradeTime.transitDate() == date }
-                else {
-                    val stations = train.stationTimes.filterValues { it.transitDate() == date }
-                    train.copy(stationTimes = stations).takeIf { stations.isNotEmpty() }
-                }
-            }.sortedWith(compareBy(ScheduledTrain::feedTime, ScheduledTrain::key))
-    }
-
-    fun trains(
-        direction: TravelDirection,
-        reference: Instant,
-        includeInTransit: Boolean,
-        delays: Map<String, Int>
-    ): List<ScheduledTrain> {
-        val date = reference.transitDate()
-        val candidates = (-1L..2L).flatMap { offset -> onDate(date.plusDays(offset), direction) }
-        val horizon = reference.plus(1, ChronoUnit.DAYS)
-        if (direction == TravelDirection.ToBelgrade) {
-            return candidates.mapNotNull { train ->
-                val stations = train.stationTimes.filterValues { it >= reference && it <= horizon }
-                if (stations.isEmpty()) null else train.copy(stationTimes = stations)
-            }.sortedBy { train -> train.stationTimes.values.min() }.take(5)
-        }
-
-        val recent = if (includeInTransit) {
-            candidates.filter { train ->
-                train.belgradeTime < reference &&
-                    train.belgradeTime >= reference.minus(1, ChronoUnit.HOURS) &&
-                    train.stationTimes.values.max().plus((delays[train.key] ?: 0).toLong(), ChronoUnit.MINUTES) >
-                    reference
-            }.sortedBy { it.belgradeTime }.takeLast(2)
-        } else {
-            emptyList()
-        }
-        val upcoming = candidates.filter { it.belgradeTime in reference..horizon }
-            .sortedBy { it.belgradeTime }
-            .take(5)
-        return recent + upcoming
-    }
-
-    private fun onDate(date: LocalDate, direction: TravelDirection): List<ScheduledTrain> =
-        schedule.activeOn(date)?.trips.orEmpty().mapNotNull { trip ->
-            if (trip.direction != direction || !trip.rule.runsOn(date)) return@mapNotNull null
-            val outbound = direction == TravelDirection.FromBelgrade
-            val belgrade = (if (outbound) trip.belgrade.departure else trip.belgrade.arrival)
-                ?: return@mapNotNull null
-            val stationTimes = trip.stations.mapNotNull { (station, clock) ->
-                val seconds = if (outbound) clock.arrival else clock.departure
-                seconds?.let { station to date.pdfTime(it) }
-            }.toMap()
-            if (stationTimes.isEmpty()) null else ScheduledTrain(trip, date, date.pdfTime(belgrade), stationTimes)
-        }
-
-    private fun LocalDate.pdfTime(seconds: Int): Instant =
-        plusDays((seconds / SECONDS_PER_DAY).toLong())
-            .atTransitTime(LocalTime.ofSecondOfDay((seconds % SECONDS_PER_DAY).toLong()))
 }
 
 internal class BusScheduleService(
@@ -396,7 +236,7 @@ internal object ConnectionCalculator {
         delay: Int = 0,
         previouslyShown: Set<String> = emptySet()
     ): Map<Station, StationConnections> {
-        val outbound = train.trip.direction == TravelDirection.FromBelgrade
+        val outbound = train.direction == TravelDirection.FromBelgrade
         val passed = train.hasPassed(now, delay)
         return train.stationTimes.entries.sortedBy { it.value }.associate { (station, instant) ->
             val scheduledOnly = passed || (!outbound && instant < now)

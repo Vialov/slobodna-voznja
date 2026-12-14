@@ -108,8 +108,8 @@ internal object SrbijaVozSchedule : ScheduleEndpoint<RailDay, List<TrainLeg>> {
             .map { (identity, legs) ->
                 val (number, belgradeTime) = identity
                 val stations = legs.associate { (station, leg) -> station to if (outbound) leg.arrival else leg.departure }
-                val trip = TrainTrip(direction, number, legs.first().second.category, StopClock(null, null), emptyMap())
-                ScheduledTrain(trip, belgradeTime.transitDate(), belgradeTime, stations)
+                ScheduledTrain(direction, number, legs.first().second.category,
+                    belgradeTime.transitDate(), belgradeTime, stations)
             }.sortedWith(compareBy(ScheduledTrain::feedTime, ScheduledTrain::key))
     }
 
@@ -125,7 +125,7 @@ internal object SrbijaVozSchedule : ScheduleEndpoint<RailDay, List<TrainLeg>> {
         val fullSource = days(sourceDate, direction).mapNotNull { key ->
             entries[key]?.takeIf { it.fullDay }?.let { key to it }
         }.toMap()
-        val confirmedNumbers = confirmed.mapTo(mutableSetOf()) { it.trip.number }
+        val confirmedNumbers = confirmed.mapTo(mutableSetOf()) { it.number }
         fun Instant.onToday(): Instant {
             val local = atZone(BELGRADE_ZONE)
             val dayOffset = ChronoUnit.DAYS.between(sourceDate, local.toLocalDate())
@@ -133,7 +133,7 @@ internal object SrbijaVozSchedule : ScheduleEndpoint<RailDay, List<TrainLeg>> {
         }
 
         val past = trains(fullSource, sourceDate, direction)
-            .filter { it.trip.number !in confirmedNumbers }
+            .filter { it.number !in confirmedNumbers }
             .mapNotNull { train ->
                 val belgradeTime = train.belgradeTime.onToday()
                 val stations = train.stationTimes.mapValues { (_, time) -> time.onToday() }
@@ -146,7 +146,7 @@ internal object SrbijaVozSchedule : ScheduleEndpoint<RailDay, List<TrainLeg>> {
                 val missingTimes = stations.filterKeys { it in missingStations }
                 if (missingTimes.isEmpty()) null else train.copy(serviceDate = belgradeTime.transitDate(),
                     belgradeTime = belgradeTime, stationTimes = missingTimes, fromComparableDay = true)
-            }.distinctBy { it.trip.number }
+            }.distinctBy { it.number }
         return (confirmed + past).sortedWith(compareBy(ScheduledTrain::feedTime, ScheduledTrain::key))
     }
 

@@ -4,13 +4,17 @@ import android.content.res.Configuration
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
+import androidx.recyclerview.widget.RecyclerView
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -71,10 +75,59 @@ class TrainFeedInstrumentedTest {
     }
 
     @Test
+    fun refreshStatusUpdatesTheButtonWithoutInvalidatingTheTrainList() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val now = Instant.now()
+                val key = RailDay(now.transitDate(), TravelDirection.FromBelgrade, Station.Petrovaradin)
+                val first = TrainLeg("test-1", "Re", now.plusSeconds(600), now.plusSeconds(3600))
+                val cached = OnlineScheduleEntry(listOf(first), Instant.MAX, true, fullDay = true)
+                val state = SchedulesState(rail = mapOf(key to cached))
+                activity.showSchedules(state, now)
+
+                val root = activity.findViewById<ViewGroup>(android.R.id.content)
+                val feed = root.childrenRecursively().filterIsInstance<RecyclerView>().single()
+                val refresh = root.childrenRecursively().filterIsInstance<Button>()
+                    .single { it.text == activity.getString(R.string.refresh_schedules) }
+                val adapter = requireNotNull(feed.adapter)
+                var redraws = 0
+                val observer = object : RecyclerView.AdapterDataObserver() {
+                    override fun onChanged() { redraws++ }
+                }
+                adapter.registerAdapterDataObserver(observer)
+                try {
+                    activity.showSchedules(state.copy(checking = true, loadingRail = true), now)
+                    assertFalse(refresh.isEnabled)
+                    assertEquals(activity.getString(R.string.checking_schedules), refresh.text.toString())
+                    activity.showSchedules(state, now)
+                    assertTrue(refresh.isEnabled)
+                    assertEquals(0, redraws)
+
+                    val second = first.copy(number = "test-2", departure = now.plusSeconds(4200),
+                        arrival = now.plusSeconds(6600))
+                    activity.showSchedules(state.copy(rail = mapOf(key to cached.copy(value = listOf(first, second)))), now)
+                    assertEquals(1, redraws)
+                    assertEquals(2, adapter.itemCount)
+                } finally {
+                    adapter.unregisterAdapterDataObserver(observer)
+                }
+            }
+        }
+    }
+
+    @Test
     fun fourButtonsFitAt320DpAndWrapWithLargeText() {
         instrumentation.runOnMainSync {
             checkButtonRows(fontScale = 1f, rowCount = 1)
             checkButtonRows(fontScale = 2f, rowCount = 2)
+        }
+    }
+
+    private fun ViewGroup.childrenRecursively(): Sequence<View> = sequence {
+        for (index in 0 until childCount) {
+            val child = getChildAt(index)
+            yield(child)
+            if (child is ViewGroup) yieldAll(child.childrenRecursively())
         }
     }
 

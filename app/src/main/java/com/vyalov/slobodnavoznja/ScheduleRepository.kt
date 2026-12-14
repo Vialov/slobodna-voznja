@@ -15,19 +15,9 @@ import java.time.Instant
 import java.time.LocalDate
 import java.util.concurrent.Executors
 
-internal const val BUS_URL =
-    "https://gitlab.com/api/v4/projects/vekejsn%2Fgtfs-generators/packages/generic/" +
-        "novi_sad-gtfs/latest/novi_sad_gtfs.zip"
-
-internal data class FeedState<T>(
-    val snapshot: ScheduleSnapshot<T>? = null,
-    val checking: Boolean = false,
-    val failed: Boolean = false
-)
-
 internal data class SchedulesState(
     val rail: Map<RailDay, OnlineScheduleEntry<List<TrainLeg>>> = emptyMap(),
-    val gtfs: FeedState<BusTimetable> = FeedState(),
+    val busTimetable: BusTimetable? = null,
     val nsmart: Map<BusDay, OnlineScheduleEntry<List<BusTrip>>> = emptyMap(),
     val loadingRail: Boolean = false,
     val checking: Boolean = false
@@ -50,19 +40,7 @@ internal class ScheduleRepository private constructor(private val context: Appli
         ::networkAvailable, ::publish
     )
 
-    private val gtfs = LocalFeed(
-        "bus", ScheduleJson.bus,
-        ScheduleRefresh(BUS_URL, HttpScheduleDownloader(context.cacheDir, 40_000_000),
-            importDownload = { source, existing, now ->
-                val parsed = GtfsImporter.read(source.path)
-                require(parsed.validity.end >= now.transitDate()) { "GTFS red vožnje je istekao" }
-                (existing ?: BusTimetable(emptyList())).accepting(parsed)
-                    .retainingFrom(now.transitDate().minusDays(5))
-            }),
-        preferCache = { cached, seed ->
-            compareValuesBy(cached, seed, { it.schedule.newest?.validity?.start }, { it.updatedAt }) >= 0
-        }
-    )
+    private val gtfs = GtfsFeed()
 
     fun subscribe(listener: (SchedulesState) -> Unit) {
         listeners += listener
@@ -86,8 +64,8 @@ internal class ScheduleRepository private constructor(private val context: Appli
         gtfs.start(force)
     }
 
-    private fun state() = SchedulesState(rail.entries, gtfs.state, nsmart.entries, rail.checking,
-        rail.checking || gtfs.state.checking || nsmart.checking)
+    private fun state() = SchedulesState(rail.entries, gtfs.snapshot?.schedule, nsmart.entries, rail.checking,
+        rail.checking || gtfs.checking || nsmart.checking)
 
     private fun networkAvailable(): Boolean = connectivity?.let { manager ->
         manager.getNetworkCapabilities(manager.activeNetwork)
@@ -104,29 +82,28 @@ internal class ScheduleRepository private constructor(private val context: Appli
         }
     }
 
-    private inner class LocalFeed<T>(
-        private val name: String,
-        private val codec: ScheduleCodec<T>,
-        private val refresher: ScheduleRefresh<T>,
-        private val preferCache: (ScheduleSnapshot<T>, ScheduleSnapshot<T>) -> Boolean
-    ) {
-        private val file = AtomicFile(File(context.noBackupFilesDir, "$name-schedule.json"))
+    private inner class GtfsFeed {
+        private val file = AtomicFile(File(context.noBackupFilesDir, BUS_SCHEDULE_FILE))
+        private val refresher = GtfsRefresh(HttpScheduleDownloader(context.cacheDir, 40_000_000))
         private var loaded = false
         private var forceAfterLoad = false
-        var state = FeedState<T>()
+        var snapshot: BusScheduleSnapshot? = null
+            private set
+        var checking = false
             private set
 
         fun start(force: Boolean) {
             if (!loaded) {
                 forceAfterLoad = forceAfterLoad || force
-                if (state.checking) return
-                state = state.copy(checking = true)
+                if (checking) return
+                checking = true
                 publish()
                 worker.execute {
                     val local = readLocal()
                     handler.post {
                         loaded = true
-                        state = FeedState(snapshot = local)
+                        snapshot = local
+                        checking = false
                         publish()
                         val forced = forceAfterLoad
                         forceAfterLoad = false
@@ -136,47 +113,46 @@ internal class ScheduleRepository private constructor(private val context: Appli
                 return
             }
 
-            if (state.checking || listeners.isEmpty() || !networkAvailable()) return
+            if (checking || listeners.isEmpty() || !networkAvailable()) return
             val now = Instant.now()
-            val lastAttempt = preferences.getLong("$name.lastAttempt", 0)
+            val lastAttempt = preferences.getLong(BUS_LAST_ATTEMPT, 0)
             val elapsed = Duration.between(Instant.ofEpochMilli(lastAttempt), now)
             if (!force && !elapsed.isNegative && elapsed < Duration.ofHours(24)) return
-            preferences.edit { putLong("$name.lastAttempt", now.toEpochMilli()) }
-            val previous = state.snapshot
-            state = state.copy(checking = true, failed = false)
+            preferences.edit { putLong(BUS_LAST_ATTEMPT, now.toEpochMilli()) }
+            val previous = snapshot
+            checking = true
             publish()
             worker.execute {
                 val result = runCatching {
                     Log.d("ScheduleRepository", "GTFS request")
-                    val fetched = refresher.fetch(previous, now, force)
+                    val fetched = refresher.fetch(previous, now)
                     if (fetched != previous) writeLocal(fetched)
                     Log.d("ScheduleRepository", if (fetched != previous) "GTFS saved" else "GTFS unchanged")
                     fetched
-                }.onFailure { Log.w("ScheduleRepository", "Unable to refresh $name schedule", it) }
+                }.onFailure { Log.w("ScheduleRepository", "Unable to refresh GTFS schedule", it) }
                 handler.post {
-                    state = FeedState(result.getOrNull() ?: previous, failed = result.isFailure)
+                    snapshot = result.getOrNull() ?: previous
+                    checking = false
                     publish()
                 }
             }
         }
 
-        private fun readLocal(): ScheduleSnapshot<T>? {
+        private fun readLocal(): BusScheduleSnapshot? {
             val bundled = runCatching {
-                context.assets.open("$name-schedule.json").bufferedReader().use { codec.decode(it.readText()) }
-            }.onFailure { Log.w("ScheduleRepository", "Unable to read bundled $name schedule", it) }.getOrNull()
+                context.assets.open(BUS_SCHEDULE_FILE).bufferedReader().use { BusScheduleJson.decode(it.readText()) }
+            }.onFailure { Log.w("ScheduleRepository", "Unable to read bundled GTFS schedule", it) }.getOrNull()
             if (!file.baseFile.exists() && !File(file.baseFile.path + ".bak").exists()) return bundled
             val cached = runCatching {
-                file.openRead().bufferedReader().use { codec.decode(it.readText()) }
-            }.onFailure { Log.w("ScheduleRepository", "Unable to read cached $name schedule", it) }.getOrNull()
-            return when {
-                cached == null -> bundled
-                bundled == null || preferCache(cached, bundled) -> cached
-                else -> bundled
-            }
+                file.openRead().bufferedReader().use { BusScheduleJson.decode(it.readText()) }
+            }.onFailure { Log.w("ScheduleRepository", "Unable to read cached GTFS schedule", it) }.getOrNull()
+            if (cached == null || bundled == null) return cached ?: bundled
+            return if (compareValuesBy(cached, bundled,
+                    { it.schedule.newest?.validity?.start }, { it.updatedAt }) >= 0) cached else bundled
         }
 
-        private fun writeLocal(snapshot: ScheduleSnapshot<T>) {
-            val json = codec.encode(snapshot)
+        private fun writeLocal(snapshot: BusScheduleSnapshot) {
+            val json = BusScheduleJson.encode(snapshot)
             val stream = file.startWrite()
             try {
                 stream.write(json.toByteArray(Charsets.UTF_8))
@@ -189,6 +165,9 @@ internal class ScheduleRepository private constructor(private val context: Appli
     }
 
     companion object {
+        private const val BUS_SCHEDULE_FILE = "bus-schedule.json"
+        private const val BUS_LAST_ATTEMPT = "bus.lastAttempt"
+
         @Volatile private var instance: ScheduleRepository? = null
 
         fun get(context: Application): ScheduleRepository =

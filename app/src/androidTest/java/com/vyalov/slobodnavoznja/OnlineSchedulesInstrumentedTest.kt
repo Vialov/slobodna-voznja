@@ -28,11 +28,11 @@ class OnlineSchedulesInstrumentedTest {
         val entries = mapOf(petrovaradin to entry(rows), tps to entry(tpsRows))
         val trains = SrbijaVozSchedule.trains(entries, date, direction)
         assertEquals(3, trains.size)
-        val last = trains.single { it.trip.number == "32420" }
+        val last = trains.single { it.number == "32420" }
         assertEquals(date.atTransitTime(LocalTime.parse("23:24")), last.belgradeTime)
         assertEquals(date.plusDays(1).atTransitTime(LocalTime.parse("00:21")), last.stationTimes[Station.Petrovaradin])
         assertEquals(date.plusDays(1).atTransitTime(LocalTime.parse("00:31")), last.stationTimes[Station.Tps])
-        assertEquals(setOf(Station.Petrovaradin), trains.single { it.trip.number == "616" }.stationTimes.keys)
+        assertEquals(setOf(Station.Petrovaradin), trains.single { it.number == "616" }.stationTimes.keys)
         assertEquals(rows, SrbijaVozSchedule.decode(SrbijaVozSchedule.encode(rows)))
 
         val inbound = RailDay(date, TravelDirection.ToBelgrade, Station.Petrovaradin)
@@ -40,6 +40,28 @@ class OnlineSchedulesInstrumentedTest {
         val train = SrbijaVozSchedule.trains(mapOf(inbound to entry(inboundRows)), date, inbound.direction).single()
         assertEquals(date.plusDays(1).atTransitTime(LocalTime.parse("00:49")), train.belgradeTime)
         assertEquals(date.atTransitTime(LocalTime.parse("23:50")), train.feedTime)
+    }
+
+    @Test
+    fun savedTrainAndBundledBusSchedulesProvideTransfersOfflineInBothDirections() {
+        val bus = InstrumentationRegistry.getInstrumentation().targetContext.assets.open("bus-schedule.json")
+            .bufferedReader().use { BusScheduleJson.decode(it.readText()).schedule }
+        val end = date.atTransitTime(LocalTime.MAX)
+        val buses = BusScheduleService(bus)
+        val fixtures = mapOf(TravelDirection.FromBelgrade to "petrovaradin", TravelDirection.ToBelgrade to "inbound")
+        fixtures.forEach { (direction, field) ->
+            val key = RailDay(date, direction, Station.Petrovaradin)
+            val legs = SrbijaVozSchedule.parse(key, fixture.getJSONArray(field))
+            val cached = entry(SrbijaVozSchedule.decode(SrbijaVozSchedule.encode(legs)))
+            val trains = SrbijaVozSchedule.trainsForFeed(mapOf(key to cached), date, direction, now)
+            val departures = buses.departures(now, end, direction == TravelDirection.ToBelgrade)
+
+            assertTrue(trains.any { train ->
+                ConnectionCalculator.forTrain(train, departures, now, now).values.any { connections ->
+                    connections.primary.any { it.available }
+                }
+            })
+        }
     }
 
     @Test
@@ -62,7 +84,7 @@ class OnlineSchedulesInstrumentedTest {
         assertEquals(23 * 3600 + 23 * 60, departures.last().departureSeconds)
         assertEquals(departures, NSmartSchedule.decode(NSmartSchedule.encode(departures)))
         val bus = InstrumentationRegistry.getInstrumentation().targetContext.assets.open("bus-schedule.json")
-            .bufferedReader().use { ScheduleJson.bus.decode(it.readText()).schedule }
+            .bufferedReader().use { BusScheduleJson.decode(it.readText()).schedule }
         val dayEnd = date.plusDays(1).atStartOfDay(BELGRADE_ZONE).toInstant().minusSeconds(1)
         val refreshed = departures.take(1)
         val withNsmart = BusScheduleService(bus, mapOf(key to entry(refreshed))).departures(now, dayEnd, false)

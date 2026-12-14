@@ -54,14 +54,14 @@ class OnlineTrainFeedTest {
         val now = at(date, "19:28")
         val trains = SrbijaVozSchedule.trainsForFeed(entries, date, outbound, now)
         assertEquals(listOf("12552", "12756", "12654", "32414", "12554"), numbers(trains))
-        assertEquals(setOf(Station.Petrovaradin, Station.Tps), trains.single { it.trip.number == "32414" }.stationTimes.keys)
-        assertEquals("12554", trains[trains.feedPositionAt(now, includeInProgress = true)].trip.number)
+        assertEquals(setOf(Station.Petrovaradin, Station.Tps), trains.single { it.number == "32414" }.stationTimes.keys)
+        assertEquals("12554", trains[trains.feedPositionAt(now, includeInProgress = true)].number)
 
         val today = entry(listOf(leg("32414", date, "19:24", "20:21"), leg("12554", date, "19:54", "20:32")))
         val withConfirmedDeparture = SrbijaVozSchedule.trainsForFeed(entries + (petrovaradin to today), date, outbound, now)
         assertEquals(numbers(trains), numbers(withConfirmedDeparture))
         assertEquals("32414", withConfirmedDeparture[withConfirmedDeparture.feedPositionAt(now,
-            includeInProgress = true)].trip.number)
+            includeInProgress = true)].number)
     }
 
     @Test
@@ -96,7 +96,7 @@ class OnlineTrainFeedTest {
     private fun entry(legs: List<TrainLeg>, fullDay: Boolean = false) =
         OnlineScheduleEntry(legs, Instant.MAX, true, fullDay)
 
-    private fun numbers(trains: List<ScheduledTrain>) = trains.map { it.trip.number }
+    private fun numbers(trains: List<ScheduledTrain>) = trains.map { it.number }
 
     private fun leg(number: String, date: LocalDate, departure: String, arrival: String) =
         TrainLeg(number, "Re", at(date, departure), at(date, arrival))

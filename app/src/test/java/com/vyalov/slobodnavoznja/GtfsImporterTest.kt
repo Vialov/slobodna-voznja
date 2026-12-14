@@ -5,7 +5,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
-import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalTime
 import java.util.zip.ZipEntry
@@ -71,23 +70,6 @@ class GtfsImporterTest {
         val saturdayBuses = service.departures(saturday.atTransitTime(LocalTime.MIDNIGHT),
             saturday.atTransitTime(LocalTime.NOON), false)
         assertEquals(listOf("weekday41", "saturday"), saturdayBuses.map { it.trip.id })
-    }
-
-    @Test
-    fun stateAndReligiousHolidaysAreHandledAccordingToFootnoteType() {
-        val national = TrainRule(excludedDays = setOf(DayOfWeek.SATURDAY, DayOfWeek.SUNDAY),
-            excludesStateHolidays = true)
-        val saturdayAndEve = TrainRule(excludedDays = setOf(DayOfWeek.SATURDAY),
-            excludesBeforeStateHolidays = true)
-        assertFalse(national.runsOn(LocalDate.parse("2026-11-11")))
-        assertTrue(national.runsOn(LocalDate.parse("2026-11-12")))
-        assertFalse(national.runsOn(LocalDate.parse("2027-02-15")))
-        assertFalse(national.runsOn(LocalDate.parse("2026-02-17")))
-        assertFalse(saturdayAndEve.runsOn(LocalDate.parse("2026-11-10")))
-        assertTrue(saturdayAndEve.runsOn(sunday))
-        assertTrue(SerbianHolidays.isReligiousHoliday(LocalDate.parse("2026-04-10")))
-        assertTrue(SerbianHolidays.isReligiousHoliday(LocalDate.parse("2026-04-13")))
-        assertFalse(SerbianHolidays.isStateHoliday(LocalDate.parse("2026-04-13")))
     }
 
     private fun importFixture(): BusSchedule {

@@ -7,7 +7,6 @@
     <string name="time_on_date">%1$s (%2$s)</string>
     <string name="loading_trains">Učitavanje vozova…</string>
     <string name="no_train_schedule">Nema važećeg reda vožnje vozova za izabrani datum.</string>
-    <string name="no_trains">Nema skorih polazaka vozova.</string>
     <string name="departure_from_belgrade">Beograd · polazak %1$s</string>
     <string name="arrival_in_belgrade">Beograd · dolazak %1$s</string>
     <string name="belgrade">Beograd</string>
