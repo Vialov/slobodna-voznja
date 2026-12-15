@@ -202,6 +202,14 @@ internal class BusScheduleService(
             }
             date = date.plusDays(1)
         }
+        if (towardsStation) {
+            // The timetable can repeat Alibegovac runs from Novo naselje under regular line 9.
+            val alibegovacDepartures = candidates.asSequence().filter { it.trip.line == BusLine.Alibegovac }
+                .map { it.serviceDate to it.departure }.toSet()
+            candidates.removeAll {
+                it.trip.line == BusLine.Nine && (it.serviceDate to it.departure) in alibegovacDepartures
+            }
+        }
         return candidates.sortedBy { it.departure }
     }
 }
