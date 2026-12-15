@@ -1,0 +1,4 @@
+<resources>
+    <item name="schedule_body" type="id" />
+    <item name="schedule_controls" type="id" />
+</resources>

@@ -22,6 +22,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.coordinatorlayout.widget.CoordinatorLayout
 import androidx.core.text.buildSpannedString
 import androidx.core.view.AccessibilityDelegateCompat
 import androidx.core.view.ViewCompat
@@ -29,6 +30,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.appbar.AppBarLayout
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
@@ -40,6 +42,7 @@ import kotlin.math.ceil
 class MainActivity : AppCompatActivity() {
     private val repository by lazy { ScheduleRepository.get(application) }
     private val handler = Handler(Looper.getMainLooper())
+    private lateinit var scheduleControls: AppBarLayout
     private lateinit var results: RecyclerView
     private lateinit var feedLayout: LinearLayoutManager
     private val feedAdapter = TrainFeedAdapter()
@@ -151,18 +154,6 @@ class MainActivity : AppCompatActivity() {
             view.setPadding(edges.left + dp(14), edges.top + dp(10), edges.right + dp(14), edges.bottom)
             insets
         }
-        val filters = column()
-        val filterPanel = object : ScrollView(this) {
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val maxHeight = View.MeasureSpec.getSize(heightMeasureSpec) * 3 / 5
-                val height = if (View.MeasureSpec.getMode(heightMeasureSpec) == View.MeasureSpec.UNSPECIFIED) {
-                    heightMeasureSpec
-                } else View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST)
-                super.onMeasure(widthMeasureSpec, height)
-            }
-        }.apply { addView(filters) }
-        root.addView(filterPanel, fullWidth())
-
         val heading = row()
         heading.addView(text(getString(R.string.app_name), 23f, bold = true), weight())
         refreshButton = button(getString(R.string.refresh_schedules)) {
@@ -172,7 +163,7 @@ class MainActivity : AppCompatActivity() {
         }
             .apply { minimumWidth = dp(74) }
         heading.addView(refreshButton)
-        filters.addView(heading)
+        root.addView(heading)
 
         routeButton = button("") {
             direction = if (direction == TravelDirection.FromBelgrade) TravelDirection.ToBelgrade
@@ -188,10 +179,14 @@ class MainActivity : AppCompatActivity() {
             compoundDrawablePadding = dp(10)
             styleButton(this, getColor(R.color.md_surface), getColor(R.color.md_text_primary), 17, outline = true)
         }
-        filters.addView(routeButton, fullWidth(5))
+        root.addView(routeButton, fullWidth(5))
+        root.addView(buildScheduleBody(buildScheduleControls()),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        return root
+    }
 
-        val controls = column()
-        filters.addView(controls, fullWidth(10))
+    private fun buildScheduleControls(): View {
+        val controls = column().apply { setPadding(0, dp(10), 0, 0) }
         val days = row().apply {
             background = rounded(getColor(R.color.md_surface_variant), 18)
             setPadding(dp(3), dp(2), dp(3), dp(2))
@@ -216,6 +211,53 @@ class MainActivity : AppCompatActivity() {
             }.apply { minimumHeight = dp(48) }
         }
         controls.addView(TrainJumpButtons(this, timeButtons.values.toList()), fullWidth(5))
+        return controls
+    }
+
+    private fun buildScheduleBody(controls: View): View {
+        val matchParent = ViewGroup.LayoutParams.MATCH_PARENT
+        val wrapContent = ViewGroup.LayoutParams.WRAP_CONTENT
+        val body = CoordinatorLayout(this).apply { id = R.id.schedule_body }
+        val panel = ScrollView(this).apply {
+            isNestedScrollingEnabled = false
+            addView(controls)
+        }
+        scheduleControls = AppBarLayout(this).apply {
+            id = R.id.schedule_controls
+            setBackgroundColor(getColor(R.color.md_background))
+            stateListAnimator = null
+            elevation = 0f
+            addView(panel, AppBarLayout.LayoutParams(matchParent, wrapContent).apply {
+                scrollFlags = AppBarLayout.LayoutParams.SCROLL_FLAG_SCROLL or
+                    AppBarLayout.LayoutParams.SCROLL_FLAG_ENTER_ALWAYS or AppBarLayout.LayoutParams.SCROLL_FLAG_SNAP
+            })
+            addOnOffsetChangedListener(AppBarLayout.OnOffsetChangedListener { bar, offset ->
+                val hidden = bar.totalScrollRange > 0 && offset == -bar.totalScrollRange
+                panel.importantForAccessibility = if (hidden) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                    else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                panel.descendantFocusability = if (hidden) ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                    else ViewGroup.FOCUS_AFTER_DESCENDANTS
+                if (hidden && panel.hasFocus()) panel.clearFocus()
+            })
+        }
+        body.addView(scheduleControls, CoordinatorLayout.LayoutParams(matchParent, wrapContent).apply {
+            behavior = object : AppBarLayout.Behavior() {
+                init {
+                    // Let the panel scroll its own contents on short screens.
+                    setDragCallback(object : DragCallback() {
+                        override fun canDrag(appBarLayout: AppBarLayout) = false
+                    })
+                }
+
+                override fun onMeasureChild(parent: CoordinatorLayout, child: AppBarLayout,
+                    parentWidthMeasureSpec: Int, widthUsed: Int, parentHeightMeasureSpec: Int, heightUsed: Int): Boolean {
+                    val heightLimit = View.MeasureSpec.getSize(parentHeightMeasureSpec) * 3 / 5
+                    val heightSpec = View.MeasureSpec.makeMeasureSpec(heightLimit, View.MeasureSpec.AT_MOST)
+                    parent.onMeasureChild(child, parentWidthMeasureSpec, widthUsed, heightSpec, heightUsed)
+                    return true
+                }
+            }
+        })
 
         feedLayout = LinearLayoutManager(this)
         results = RecyclerView(this).apply {
@@ -233,8 +275,10 @@ class MainActivity : AppCompatActivity() {
                 }
             })
         }
-        root.addView(results, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        return root
+        body.addView(results, CoordinatorLayout.LayoutParams(matchParent, matchParent).apply {
+            behavior = AppBarLayout.ScrollingViewBehavior()
+        })
+        return body
     }
 
     private fun openSelection(now: Instant = Instant.now(), recalculateTime: Boolean = false) {
@@ -313,9 +357,15 @@ class MainActivity : AppCompatActivity() {
             JgspSundaySchedule::bundled)
         if (trains.isEmpty()) {
             retainedPosition = position
+            if (results.isNestedScrollingEnabled) {
+                results.stopScroll()
+                results.isNestedScrollingEnabled = false
+                scheduleControls.setExpanded(true, false)
+            }
             feedAdapter.showEmpty(if (data.loadingRail) R.string.loading_trains else R.string.no_train_schedule)
             return
         }
+        if (!results.isNestedScrollingEnabled) results.isNestedScrollingEnabled = true
 
         val outbound = direction == TravelDirection.FromBelgrade
         val firstBusDate = if (outbound) referenceDate else referenceDate.minusDays(1)
