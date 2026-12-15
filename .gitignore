@@ -28,4 +28,5 @@ captures/
 Thumbs.db
 
 release-key.jks
+/slobodna-voznja-release-key.jks
 keystore.properties
